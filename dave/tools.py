@@ -1,0 +1,295 @@
+"""Tools the agent can call. Anything risky asks for confirmation first."""
+import re
+import subprocess
+from pathlib import Path
+
+from . import memory
+from .config import BLOCKED, HOME, WORKDIR
+
+RISKY_CLICK = re.compile(r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b", re.I)
+
+
+def _safe_path(p: str) -> Path:
+    path = Path(p).expanduser()
+    if not path.is_absolute():
+        path = WORKDIR / path
+    path = path.resolve()
+    if Path.home() not in path.parents and path != Path.home():
+        raise PermissionError("Only paths inside your home folder are allowed.")
+    s = str(path)
+    if any(b in s for b in BLOCKED):
+        raise PermissionError("That path is blocked for safety.")
+    return path
+
+
+class Browser:
+    """Its own Chrome profile: your normal tabs and passwords are never visible to it."""
+
+    def __init__(self):
+        self.pw = self.ctx = self.page = None
+
+    def _ensure(self):
+        if self.page:
+            return
+        from playwright.sync_api import sync_playwright
+        self.pw = sync_playwright().start()
+        try:
+            self.ctx = self.pw.chromium.launch_persistent_context(
+                str(HOME / "browser-profile"), headless=False, viewport={"width": 1280, "height": 800}
+            )
+        except Exception as e:
+            self.pw.stop()
+            self.pw = None
+            raise RuntimeError(
+                "The agent's browser is not installed. Tell the user to run in Terminal: "
+                "python -m playwright install chromium  (then restart). Meanwhile use fetch_url instead. "
+                f"Details: {str(e)[:120]}"
+            )
+        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+
+    def open(self, url):
+        self._ensure()
+        if not url.startswith("http"):
+            url = "https://" + url
+        self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        return f"Opened {self.page.url} - {self.page.title()}"
+
+    def text(self):
+        self._ensure()
+        return self.page.inner_text("body")[:6000]
+
+    def elements(self):
+        self._ensure()
+        items = self.page.evaluate(
+            """() => [...document.querySelectorAll('a,button,input,textarea,select')].slice(0,60)
+            .map(e => e.tagName.toLowerCase()+' | '+(e.innerText||e.value||e.placeholder||e.name||e.getAttribute('aria-label')||'').trim().slice(0,80))"""
+        )
+        return "\n".join(items)
+
+    def click(self, target):
+        self._ensure()
+        try:
+            self.page.locator(target).first.click(timeout=4000)
+        except Exception:
+            self.page.get_by_text(target).first.click(timeout=4000)
+        self.page.wait_for_load_state("domcontentloaded")
+        return f"Clicked '{target}'. Now at {self.page.url}"
+
+    def fill(self, target, value):
+        self._ensure()
+        for loc in (
+            self.page.locator(target),
+            self.page.get_by_label(target),
+            self.page.get_by_placeholder(target),
+        ):
+            try:
+                loc.first.fill(value, timeout=3000)
+                return f"Filled '{target}'"
+            except Exception:
+                continue
+        return f"Could not find a field matching '{target}'"
+
+    def current(self):
+        return self.page.url if self.page else "(no page open)"
+
+
+class Tools:
+    def __init__(self):
+        self.confirm = lambda q: False
+        self.browser = Browser()
+
+    # ---- files ----
+    def list_dir(self, path=".", **kw):
+        if not path or path.strip().lower() in ("workspace", "workdir", "working folder", "work folder"):
+            path = "."
+        p = _safe_path(path)
+        if not p.exists():
+            return f"Error: {p} does not exist. The working folder is {WORKDIR}."
+        return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())[:200]) or "(empty)"
+
+    def read_file(self, path):
+        return _safe_path(path).read_text(errors="replace")[:8000]
+
+
+    def write_file(self, path=None, content=None, **kw):
+        """Create or overwrite a file after explicit confirmation."""
+        path = path or kw.get("filename") or kw.get("file_path") or kw.get("file") or kw.get("name")
+
+        if content is None:
+            content = kw.get("text") or kw.get("contents") or kw.get("data") or kw.get("body")
+
+        if not path:
+            return "Error: write_file needs 'path'."
+
+        if content is None:
+            return "Error: write_file needs 'content'."
+
+        if not isinstance(content, str):
+            import json
+            content = json.dumps(content, ensure_ascii=False, indent=2)
+
+        p = _safe_path(path)
+
+        if p.exists() and p.is_dir():
+            return f"Error: {p} is a directory."
+
+        exists = p.exists()
+        action = "OVERWRITE existing file" if exists else "CREATE new file"
+
+        preview = content[:300] + ("..." if len(content) > 300 else "")
+        question = (
+            f"{action}:\n{p}\n"
+            f"({len(content)} chars)\n---\n{preview}"
+        )
+
+        if not self.confirm(question):
+            return f"User declined. File was not changed: {p}"
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+        return f"File {'overwritten' if exists else 'created'}: {p}"
+
+
+    def append_file(self, path=None, content=None, **kw):
+        """Append text to an existing file after explicit confirmation."""
+        path = path or kw.get("filename") or kw.get("file_path") or kw.get("file")
+
+        if content is None:
+            content = kw.get("text") or kw.get("contents") or kw.get("body")
+
+        if not path:
+            return "Error: append_file needs 'path'."
+
+        if content is None:
+            return "Error: append_file needs 'content'."
+
+        if not isinstance(content, str):
+            return "Error: append_file content must be a string."
+
+        p = _safe_path(path)
+
+        if not p.exists():
+            return f"Error: file does not exist: {p}. Use write_file to create it."
+
+        if not p.is_file():
+            return f"Error: not a regular file: {p}"
+
+        preview = content[:300] + ("..." if len(content) > 300 else "")
+
+        question = (
+            f"APPEND to existing file:\n{p}\n"
+            f"({len(content)} chars)\n---\n{preview}"
+        )
+
+        if not self.confirm(question):
+            return f"User declined. File was not changed: {p}"
+
+        with p.open("a", encoding="utf-8") as file:
+            file.write(content)
+
+        return f"Text appended to: {p}"
+
+
+    # ---- shell ----
+    def run_shell(self, command):
+        if not self.confirm(f"Run shell command in {WORKDIR}:\n$ {command}"):
+            return "User declined."
+        try:
+            r = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return "Command timed out after 90s."
+        return (f"exit={r.returncode}\n{r.stdout}\n{r.stderr}")[:4000]
+
+    # ---- web ----
+    def web_search(self, query=None, **kw):
+        query = query or kw.get("q") or kw.get("text")
+        if not query:
+            return "Error: web_search needs 'query'."
+        from ddgs import DDGS
+        errors = []
+        for backend in ("auto", "duckduckgo", "bing", "brave"):
+            try:
+                res = DDGS(timeout=8).text(query, max_results=6, backend=backend)
+                if res:
+                    return "\n\n".join(f"{r['title']}\n{r['href']}\n{r['body']}" for r in res)
+            except Exception as e:
+                errors.append(f"{backend}: {str(e)[:70]}")
+        return (
+            "SEARCH FAILED (" + "; ".join(errors) + "). Tell the user web search is unavailable right now "
+            "(a VPN or network problem is likely). Do NOT answer current facts from memory. "
+            "You may try fetch_url on an official site instead."
+        )
+
+    def fetch_url(self, url=None, **kw):
+        """Download a web page and return its plain text (no browser needed)."""
+        import html as _html
+        import urllib.request
+        url = url or kw.get("link") or kw.get("page")
+        if not url:
+            return "Error: fetch_url needs 'url'."
+        if not url.startswith("http"):
+            url = "https://" + url
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) DaveLocal"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            charset = r.headers.get_content_charset() or "utf-8"
+            raw = r.read(1_500_000).decode(charset, "replace")
+        raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
+        text = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
+        return re.sub(r"\s+", " ", text).strip()[:9000]
+
+    def browser_open(self, url):
+        return self.browser.open(url)
+
+    def browser_text(self):
+        return self.browser.text()
+
+    def browser_elements(self):
+        return self.browser.elements()
+
+    def browser_click(self, target):
+        if RISKY_CLICK.search(target) and not self.confirm(
+            f"About to click '{target}' on {self.browser.current()}. Allow?"
+        ):
+            return "User declined."
+        return self.browser.click(target)
+
+    def browser_fill(self, target, value):
+        return self.browser.fill(target, value)
+
+    # ---- memory ----
+    def remember(self, fact):
+        memory.remember(fact)
+        return "Saved."
+
+
+def _t(name, desc, props=None, required=None):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {k: {"type": "string", "description": v} for k, v in (props or {}).items()},
+                "required": required or list((props or {}).keys()),
+            },
+        },
+    }
+
+
+SCHEMAS = [
+    _t("list_dir", "List files in a folder.", {"path": "Folder path. Leave empty or use . for the working folder"}, []),
+    _t("read_file", "Read a text file.", {"path": "File path"}),
+    _t("write_file", "Create a NEW file, or replace the ENTIRE contents of an existing one (asks the user).", {"path": "File path", "content": "Full file content"}),
+    _t("append_file", "Add text to the END of an existing file, keeping what is already there (asks the user).", {"path": "Existing file path", "content": "Text to append"}),
+    _t("run_shell", "Run a shell command on the Mac (asks the user).", {"command": "Command to run"}),
+    _t("web_search", "Search the web.", {"query": "Search query"}),
+    _t("fetch_url", "Download a web page and read its text (works without the browser; good for official sites).", {"url": "Page URL"}),
+    _t("browser_open", "Open a URL in the agent's own browser.", {"url": "URL"}),
+    _t("browser_text", "Read visible text of the current page.", {}, []),
+    _t("browser_elements", "List links, buttons and inputs on the current page.", {}, []),
+    _t("browser_click", "Click an element by CSS selector or visible text.", {"target": "Selector or text"}),
+    _t("browser_fill", "Type into a field by selector, label or placeholder.", {"target": "Field", "value": "Text"}),
+    _t("remember", "Save a lasting fact about the user.", {"fact": "The fact"}),
+]

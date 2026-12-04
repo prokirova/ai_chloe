@@ -1,0 +1,15 @@
+# .env
+.env
+
+# venv
+.venv/
+
+# pycache
+__pycache__/
+.idea/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
