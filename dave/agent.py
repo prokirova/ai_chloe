@@ -56,7 +56,20 @@ class Agent:
         called_tool, nudges = False, 0
         file_ops = []  # what write_file / append_file REALLY did, as reported by the tools
         for _ in range(MAX_STEPS):
-            msg = ollama.chat(model=MODEL, messages=messages, tools=SCHEMAS, think=THINK).message
+            msg = ollama.chat(
+                model=MODEL,
+                messages=messages,
+                tools=SCHEMAS,
+                think=THINK,
+                options={
+                    "num_ctx": 4096,
+                    "num_predict": 512,
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 40,
+                },
+                keep_alive="30m",
+            ).message
             messages.append(msg)
             if not msg.tool_calls:
                 reply = msg.content or "(no answer)"
