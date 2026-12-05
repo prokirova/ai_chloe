@@ -49,10 +49,38 @@ class Browser:
 
     def open(self, url):
         self._ensure()
+
         if not url.startswith("http"):
             url = "https://" + url
-        self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        return f"Opened {self.page.url} - {self.page.title()}"
+
+        self.page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=30000
+        )
+
+        try:
+            self.page.wait_for_load_state(
+                "networkidle",
+                timeout=5000
+            )
+        except Exception:
+            pass
+
+        title = self.page.title()
+
+        try:
+            content = self.page.locator("body").inner_text(
+                timeout=5000
+            )[:6000]
+        except Exception as e:
+            content = f"Could not read page content: {e}"
+
+        return (
+            f"Opened: {self.page.url}\n"
+            f"Title: {title}\n\n"
+            f"PAGE CONTENT:\n{content}"
+        )
 
     def text(self):
         self._ensure()
@@ -68,12 +96,28 @@ class Browser:
 
     def click(self, target):
         self._ensure()
+
         try:
-            self.page.locator(target).first.click(timeout=4000)
+            self.page.locator(target).first.click(timeout=5000)
         except Exception:
-            self.page.get_by_text(target).first.click(timeout=4000)
-        self.page.wait_for_load_state("domcontentloaded")
-        return f"Clicked '{target}'. Now at {self.page.url}"
+            self.page.get_by_text(
+                target,
+                exact=True
+            ).first.click(timeout=5000)
+
+        try:
+            self.page.wait_for_load_state(
+                "domcontentloaded",
+                timeout=5000
+            )
+        except Exception:
+            pass
+
+        return (
+            f"Clicked: {target}\n"
+            f"Current URL: {self.page.url}\n"
+            f"PAGE CONTENT:\n{self.text()}"
+        )
 
     def fill(self, target, value):
         self._ensure()
@@ -286,9 +330,28 @@ SCHEMAS = [
     _t("run_shell", "Run a shell command on the Mac (asks the user).", {"command": "Command to run"}),
     _t("web_search", "Search the web.", {"query": "Search query"}),
     _t("fetch_url", "Download a web page and read its text (works without the browser; good for official sites).", {"url": "Page URL"}),
-    _t("browser_open", "Open a URL in the agent's own browser.", {"url": "URL"}),
-    _t("browser_text", "Read visible text of the current page.", {}, []),
-    _t("browser_elements", "List links, buttons and inputs on the current page.", {}, []),
+_t(
+    "browser_open",
+    "Open a website and return its visible page content. "
+    "Opening a page is not enough if the user requested information extraction.",
+    {"url": "URL"},
+),
+
+_t(
+    "browser_text",
+    "Read visible text from the current page. "
+    "Use this to extract information after opening a website or navigating.",
+    {},
+    []
+),
+
+_t(
+    "browser_elements",
+    "Inspect links, buttons and inputs on the current page. "
+    "Use this to find navigation elements.",
+    {},
+    []
+),
     _t("browser_click", "Click an element by CSS selector or visible text.", {"target": "Selector or text"}),
     _t("browser_fill", "Type into a field by selector, label or placeholder.", {"target": "Field", "value": "Text"}),
     _t("remember", "Save a lasting fact about the user.", {"fact": "The fact"}),

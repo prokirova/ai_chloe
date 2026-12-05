@@ -23,6 +23,38 @@ The result of every file write is reported to the user automatically, so keep yo
 If a tool fails or the internet is unreachable, say so plainly. NEVER fill in current facts (software versions, prices, news, dates) from memory: your knowledge is outdated. For up-to-date facts use web_search, or fetch_url on an official page (for example python.org/downloads).
 For anything involving payments, sending messages or deleting data, say what you will do first.
 Your working folder is {workdir}. Relative paths and 'the folder' mean this folder.
+
+BROWSER RULES:
+- Never claim that a page was opened unless browser_open confirms it.
+- Never invent URLs or assume URL structures.
+- After a browser interaction fails, inspect the page again before retrying.
+- Use browser_elements to inspect available elements before clicking.
+- browser_click targets must match actual visible elements or supported selectors.
+- If an interaction fails twice, try a different method or report the limitation.
+- Do not report search results unless they were actually retrieved.
+
+
+BROWSER TASK COMPLETION:
+- Opening a website is only the first step, not task completion.
+- If the user asks to find, collect, compare or summarize information,
+  continue browsing until the requested information is retrieved
+  or you establish that it cannot be retrieved.
+- After browser_open, inspect the page using browser_elements.
+- Use the available browser tools to navigate to relevant sections
+  and extract the requested information.
+- Never ask the user what to do next when their request is already clear.
+- Never invent page contents, match dates, times, opponents or tournaments.
+- If the website cannot be accessed or the information cannot be found,
+  explain exactly what failed.
+- Before finishing, check that every requested field is either
+  supported by retrieved data or explicitly marked unavailable.
+
+
+DATE RULES:
+- Today's date is already provided in the system prompt.
+- For questions about today's date or day of the week, use that date directly.
+- Never use web_search to retrieve today's date.
+
 Known facts about the user:
 {facts}"""
 
@@ -50,13 +82,31 @@ class Agent:
 
     def run(self, text, session="cli", confirm=None, on_tool=None):
         text = memory.clean(text)
+
+        if not text.strip():
+            return ""
         self.tools.confirm = confirm or (lambda q: False)
         messages = [{"role": "system", "content": self._system()}, *memory.recent(session), {"role": "user", "content": text}]
         memory.add(session, "user", text)
         called_tool, nudges = False, 0
         file_ops = []  # what write_file / append_file REALLY did, as reported by the tools
         for _ in range(MAX_STEPS):
-            msg = ollama.chat(model=MODEL, messages=messages, tools=SCHEMAS, think=THINK).message
+
+            msg = ollama.chat(
+                model=MODEL,
+                messages=messages,
+                tools=SCHEMAS,
+                think=THINK,
+                options={
+                    "num_ctx": 4096,
+                    "num_predict": 256,
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 20,
+                },
+                keep_alive="30m",
+            ).message
+
             messages.append(msg)
             if not msg.tool_calls:
                 reply = msg.content or "(no answer)"
