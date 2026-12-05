@@ -130,5 +130,5 @@ def test_step_limit_still_reports_real_writes(env):
 
     answer = env.agent.run("loop", env.session, confirm=lambda q: True)
 
-    assert "I stopped after too many steps" in answer
+    assert "лимит шагов" in answer
     assert "✅" in answer

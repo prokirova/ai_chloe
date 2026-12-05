@@ -4,3 +4,4 @@ playwright>=1.47
 ddgs>=9.0
 faster-whisper>=1.0
 python-telegram-bot>=21.0
+openai>=1.0.0
