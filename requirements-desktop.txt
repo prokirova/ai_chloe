@@ -1,0 +1,16 @@
+# Desktop control for D.A.V.E. (Windows only): pip install -r requirements-desktop.txt
+pyautogui
+pyperclip
+mss
+pillow
+psutil
+pywinauto
+# Windows' built-in OCR (reads text from any app, e.g. Steam)
+winrt-runtime
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Media.Ocr
+winrt-Windows.Storage
+winrt-Windows.Storage.Streams
