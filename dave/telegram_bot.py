@@ -21,7 +21,13 @@ _whisper = None
 def transcribe(path: str) -> str:
     global _whisper
     if _whisper is None:
-        from faster_whisper import WhisperModel
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            raise RuntimeError(
+                "Voice transcription is not installed. Run: pip install -r requirements-voice.txt "
+                "(works best on Python 3.12)"
+            )
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     segments, _ = _whisper.transcribe(path)
     return " ".join(s.text.strip() for s in segments)

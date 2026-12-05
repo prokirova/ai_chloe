@@ -9,6 +9,52 @@ from .config import BLOCKED, HOME, WORKDIR
 RISKY_CLICK = re.compile(r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b", re.I)
 
 
+def normalize_url(raw: str) -> str:
+    """Clean up URLs as models and chats write them: markdown links, <angle brackets>, quotes, trailing dots."""
+    u = (raw or "").strip().strip("`'\"")
+    m = re.search(r"\]\(\s*<?(https?://[^)\s>]+)", u)  # [text](https://...)  ->  https://...
+    if m:
+        u = m.group(1)
+    u = u.strip("<>").strip().lstrip("(")
+    u = u.rstrip(".,;:!?'\"")
+    while u.endswith(")") and u.count(")") > u.count("("):  # keep Wikipedia-style Foo_(bar) intact
+        u = u[:-1]
+    if u and not re.match(r"^https?://", u, re.I):
+        u = "https://" + u
+    return u
+
+
+def _links_section(raw_html: str, base_url: str, limit: int = 25, max_chars: int = 1500) -> str:
+    """Links from the page body (after the first <h1>, to skip site navigation), so the model never has to guess URLs."""
+    import html as _html
+    from urllib.parse import urljoin
+    h1 = re.search(r"(?i)<h1\b", raw_html)
+    body = raw_html[h1.start():] if h1 else raw_html
+    seen, lines, size = set(), [], 0
+    for href, label in re.findall(r'(?is)<a\b[^>]*?href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', body):
+        href = _html.unescape(href).strip()
+        link = urljoin(base_url, href)
+        if href.startswith("#") or link.split("#")[0] == base_url.split("#")[0]:
+            continue  # same-page anchors are not new pages
+        label = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", label))).strip(" ¶")[:60]
+        if not label or not link.startswith("http") or link in seen:
+            continue
+        seen.add(link)
+        line = f"- {label} -> {link}"
+        if size + len(line) > max_chars or len(lines) >= limit:
+            break
+        lines.append(line)
+        size += len(line) + 1
+    return "\n\nLINKS ON THIS PAGE (use these exact URLs, never guess):\n" + "\n".join(lines) if lines else ""
+
+
+def fix_escaped_newlines(text: str) -> str:
+    """Small models sometimes send line breaks as the two characters backslash+n. Turn them into real ones."""
+    if "\\n" in text and "\n" not in text:
+        return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+    return text
+
+
 def _safe_path(p: str) -> Path:
     path = Path(p).expanduser()
     if not path.is_absolute():
@@ -50,8 +96,7 @@ class Browser:
     def open(self, url):
         self._ensure()
 
-        if not url.startswith("http"):
-            url = "https://" + url
+        url = normalize_url(url)
 
         self.page.goto(
             url,
@@ -84,7 +129,44 @@ class Browser:
 
     def text(self):
         self._ensure()
-        return self.page.inner_text("body")[:6000]
+
+        try:
+            self.page.locator("body").wait_for(
+                state="visible",
+                timeout=10000,
+            )
+
+            self.page.wait_for_timeout(1500)
+
+            selectors = [
+                "main",
+                "article",
+                "div.body",
+                "div.document",
+                "section",
+                "body",
+            ]
+
+            for selector in selectors:
+                try:
+                    locator = self.page.locator(selector).first
+                    content = locator.inner_text(timeout=5000).strip()
+
+                    if len(content) > 1000:
+                        print(
+                            f"[browser] extracted {len(content)} chars "
+                            f"from {selector}",
+                            flush=True,
+                        )
+                        return content[:15000]
+
+                except Exception:
+                    continue
+
+        except Exception as e:
+            return f"Page extraction error: {e}"
+
+        return "ERROR: Page opened, but article text was not extracted."
 
     def elements(self):
         self._ensure()
@@ -171,6 +253,7 @@ class Tools:
         if not isinstance(content, str):
             import json
             content = json.dumps(content, ensure_ascii=False, indent=2)
+        content = fix_escaped_newlines(content)
 
         p = _safe_path(path)
 
@@ -210,6 +293,7 @@ class Tools:
 
         if not isinstance(content, str):
             return "Error: append_file content must be a string."
+        content = fix_escaped_newlines(content)
 
         p = _safe_path(path)
 
@@ -266,21 +350,23 @@ class Tools:
         )
 
     def fetch_url(self, url=None, **kw):
-        """Download a web page and return its plain text (no browser needed)."""
+        """Download a web page and return its plain text plus its links (no browser needed)."""
         import html as _html
         import urllib.request
+        from urllib.parse import urljoin
         url = url or kw.get("link") or kw.get("page")
         if not url:
             return "Error: fetch_url needs 'url'."
-        if not url.startswith("http"):
-            url = "https://" + url
+        url = normalize_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) DaveLocal"})
         with urllib.request.urlopen(req, timeout=15) as r:
             charset = r.headers.get_content_charset() or "utf-8"
+            final_url = r.geturl()
             raw = r.read(1_500_000).decode(charset, "replace")
         raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
         text = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
-        return re.sub(r"\s+", " ", text).strip()[:9000]
+        text = re.sub(r"\s+", " ", text).strip()[:6500]
+        return text + _links_section(raw, final_url)
 
     def browser_open(self, url):
         return self.browser.open(url)

@@ -83,7 +83,7 @@ def test_persistent_false_claim_gets_a_warning(env, monkeypatch):
 
     answer = env.agent.run("create a.txt", env.session, confirm=lambda q: True)
 
-    assert "No tool was actually called" in answer
+    assert "Инструмент не вызывался" in answer
     assert not (env.workspace / "a.txt").exists()
 
 

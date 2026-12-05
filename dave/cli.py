@@ -13,7 +13,7 @@ def confirm(q):
 
 def main():
     agent = Agent()
-    print("D.A.V.E. (local). Commands: /new  /facts  /forget <id>  /quit")
+    print("D.A.V.E. (local). Commands: /new  /facts  /forget <id>  /multi  /quit")
     while True:
         try:
             text = memory.clean(input("\nyou > ")).strip()
@@ -23,7 +23,25 @@ def main():
             continue
         if text == "/quit":
             break
-        if text == "/new":
+        if text == "/multi":  # several lines as ONE request; finish with /send (or /cancel)
+            lines = []
+            while True:
+                try:
+                    line = memory.clean(input("... "))
+                except (EOFError, KeyboardInterrupt):
+                    lines = []
+                    break
+                if line.strip() == "/send":
+                    break
+                if line.strip() == "/cancel":
+                    lines = []
+                    break
+                lines.append(line)
+            text = "\n".join(lines).strip()
+            if not text:
+                print("(empty, nothing sent)")
+                continue
+        elif text == "/new":
             memory.reset("cli")
             print("Chat cleared.")
             continue
