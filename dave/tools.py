@@ -226,101 +226,6 @@ class Tools:
         self.browser = Browser()
         self.desktop = Desktop()
 
-    def open_app(self, app_name, **kw):
-        """Open a desktop application on macOS or Windows."""
-        import platform
-        import subprocess
-        import os
-        import re
-
-        name = str(app_name).strip()
-
-        if not name or len(name) > 100:
-            return "Error: invalid application name."
-
-        # Do not accept paths, shell commands or arbitrary arguments.
-        if not re.fullmatch(r"[A-Za-zА-Яа-яЁё0-9 _.-]+", name):
-            return "Error: provide only an application name."
-
-        aliases = {
-            "погода": "Weather",
-            "weather": "Weather",
-            "калькулятор": "Calculator",
-            "calculator": "Calculator",
-            "календарь": "Calendar",
-            "calendar": "Calendar",
-            "заметки": "Notes",
-            "notes": "Notes",
-            "сафари": "Safari",
-            "safari": "Safari",
-            "хром": "Google Chrome",
-            "chrome": "Google Chrome",
-            "finder": "Finder",
-            "системные настройки": "System Settings",
-            "настройки системы": "System Settings",
-            "system settings": "System Settings",
-            "excel": "Microsoft Excel",
-            "эксель": "Microsoft Excel",
-            "word": "Microsoft Word",
-            "ворд": "Microsoft Word",
-            "visual studio code": "Visual Studio Code",
-            "vscode": "Visual Studio Code",
-        }
-
-        app = aliases.get(name.lower(), name)
-        system = platform.system()
-
-        try:
-            if system == "Darwin":
-                result = subprocess.run(
-                    ["open", "-a", app],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-
-                if result.returncode != 0:
-                    return (
-                        f"Could not open '{app}'. "
-                        f"Check whether the application is installed. "
-                        f"{result.stderr[:500]}"
-                    )
-
-            elif system == "Windows":
-                windows_apps = {
-                    "Weather": "msnweather:",
-                    "Calculator": "calc.exe",
-                    "Calendar": "outlookcal:",
-                    "Notes": "notepad.exe",
-                    "Google Chrome": "chrome.exe",
-                    "Microsoft Excel": "excel.exe",
-                    "Microsoft Word": "winword.exe",
-                    "Visual Studio Code": "code.exe",
-                    "System Settings": "ms-settings:",
-                    "Finder": "explorer.exe",
-                }
-
-                target = windows_apps.get(app)
-
-                if not target:
-                    return (
-                        f"Application '{app}' is not in the Windows "
-                        "application map yet."
-                    )
-
-                os.startfile(target)
-
-            else:
-                return f"Unsupported operating system: {system}"
-
-            return f"Successfully launched: {app}"
-
-        except FileNotFoundError:
-            return f"Application not found: {app}"
-        except Exception as e:
-            return f"Could not open {app}: {str(e)[:300]}"
-
-
     # ---- files ----
     def list_dir(self, path=".", **kw):
         if not path or path.strip().lower() in ("workspace", "workdir", "working folder", "work folder"):
@@ -1024,8 +929,11 @@ SCHEMAS = [
 
     _t("append_file", "Add text to the END of an existing file, keeping what is already there (asks the user).", {"path": "Existing file path", "content": "Text to append"}),
     _t("run_shell", "Run a shell command on the user's computer (asks the user).", {"command": "Command to run"}),
-    _t("open_app", "Open (launch) an application installed on the user's computer, e.g. 'notepad', 'chrome', 'telegram', 'блокнот'.",
-       {"name": "Application name as the user said it"}),
+    _t(
+        "open_app",
+        "Open an installed application on macOS or Windows. Use the exact or commonly known app name.",
+        {"name": "Application name, in English or Russian"},
+    ),
     _t("list_apps", "List installed applications that open_app can launch. Use it when open_app did not find an app.",
        {"filter": "Optional part of the name, e.g. 'office'"}, []),
     _t("screen_read", "LOOK at the computer screen: brings the app window to the front and returns its title and the "
@@ -1073,16 +981,5 @@ _t(
     _t("browser_click", "Click an element by CSS selector or visible text.", {"target": "Selector or text"}),
     _t("browser_fill", "Type into a field by selector, label or placeholder.", {"target": "Field", "value": "Text"}),
     _t("remember", "Save a lasting fact about the user.", {"fact": "The fact"}),
-
-    _t(
-        "open_app",
-        "Open a native desktop application on macOS or Windows. "
-        "Use this for requests like opening Weather, Calculator, "
-        "Excel, Notes, Safari or System Settings. "
-        "Do not tell the user to open it manually when this tool is available.",
-        {
-            "app_name": "Application name, in English or Russian"
-        },
-    ),
 
 ]

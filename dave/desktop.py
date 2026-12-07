@@ -1,12 +1,23 @@
-"""Desktop control on Windows: see what is on screen, switch / close windows, click, type, press keys.
+"""Cross-platform desktop control for D.A.V.E. (Windows and macOS).
 
-How the agent "sees": the text of the app window is read with Windows UI Automation (buttons, fields,
-labels) and with the OCR built into Windows (any text drawn on screen, e.g. Steam or games).
-Optionally a vision model in Ollama describes the screenshot (DAVE_VISION_MODEL=qwen2.5vl:7b).
+Features:
+- List and activate application windows.
+- Read visible text using Windows UI Automation + Windows OCR,
+  or macOS Vision OCR.
+- Take screenshots and optionally describe them with an Ollama vision model.
+- Click, type, press keys, scroll and close applications.
 
-Extra packages (Windows only):  pip install -r requirements-desktop.txt
-Safety: move the mouse into a screen corner to abort a running action (pyautogui fail-safe).
+Install dependencies:
+    pip install -r requirements-desktop.txt
+
+macOS permissions:
+    System Settings -> Privacy & Security -> Screen & System Audio Recording
+    System Settings -> Privacy & Security -> Accessibility
+
+Safety:
+    Move the mouse to a screen corner to abort a running action.
 """
+
 import asyncio
 import ctypes
 import difflib
@@ -20,581 +31,1409 @@ from concurrent.futures import ThreadPoolExecutor
 from . import apps
 from .config import HOME
 
+
 IS_WIN = platform.system() == "Windows"
+IS_MAC = platform.system() == "Darwin"
+
 VISION_MODEL = os.getenv("DAVE_VISION_MODEL", "")
-MAX_ITEMS = int(os.getenv("DAVE_SCREEN_ITEMS", "70"))  # how many screen elements the model is shown
+MAX_ITEMS = int(os.getenv("DAVE_SCREEN_ITEMS", "70"))
 SHOT = HOME / "screen.png"
 
-# Clicking things with these words asks the user first (like browser_click does).
 RISKY = re.compile(
-    r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|delete|remove|uninstall|book|reserve|"
-    r"log ?out|sign ?out)\b|куп|оплат|заказ|отправ|подтвер|удал|оформ",
+    r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|delete|remove|"
+    r"uninstall|book|reserve|log ?out|sign ?out)\b|"
+    r"куп|оплат|заказ|отправ|подтвер|удал|оформ",
     re.I,
 )
-# Never force-kill these.
-PROTECTED = {"explorer.exe", "csrss.exe", "winlogon.exe", "dwm.exe", "svchost.exe", "lsass.exe",
-             "services.exe", "smss.exe", "wininit.exe", "system", "registry"}
-KEEP_UIA = {"Button", "MenuItem", "Hyperlink", "TabItem", "ListItem", "Edit", "CheckBox", "RadioButton",
-            "ComboBox", "TreeItem", "Text", "SplitButton", "MenuBar", "Menu"}
-KEY_NAMES = {"control": "ctrl", "escape": "esc", "return": "enter", "windows": "win", "cmd": "win",
-             "del": "delete", "pgup": "pageup", "pgdn": "pagedown", "ins": "insert", "spacebar": "space",
-             "ентер": "enter", "энтер": "enter", "пробел": "space", "таб": "tab", "эскейп": "esc"}
+
+PROTECTED = {
+    "explorer.exe", "csrss.exe", "winlogon.exe", "dwm.exe", "svchost.exe",
+    "lsass.exe", "services.exe", "smss.exe", "wininit.exe", "system",
+    "registry", "windowserver", "loginwindow", "kernel_task",
+}
+
+KEEP_UIA = {
+    "Button", "MenuItem", "Hyperlink", "TabItem", "ListItem", "Edit",
+    "CheckBox", "RadioButton", "ComboBox", "TreeItem", "Text",
+    "SplitButton", "MenuBar", "Menu",
+}
+
+KEY_NAMES = {
+    "control": "ctrl",
+    "escape": "esc",
+    "return": "enter",
+    "del": "delete",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+    "ins": "insert",
+    "spacebar": "space",
+    "ентер": "enter",
+    "энтер": "enter",
+    "пробел": "space",
+    "таб": "tab",
+    "эскейп": "esc",
+}
 
 Win = namedtuple("Win", "hwnd title proc pid minimized")
-Item = namedtuple("Item", "kind text x y words")  # words: [(text, x, y, w, h)] for OCR lines
+Item = namedtuple("Item", "kind text x y words")
+
+
+# ---------------------------------------------------------------------------
+# Platform-specific imports and Windows API setup
+# ---------------------------------------------------------------------------
 
 if IS_WIN:
     from ctypes import wintypes
 
-    user32, kernel32, dwmapi = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.dwmapi
-    try:  # real pixels everywhere, so screenshots and clicks use the same coordinates
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    dwmapi = ctypes.windll.dwmapi
+
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             user32.SetProcessDPIAware()
         except Exception:
             pass
+
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindow.restype = wintypes.HWND
     user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    for _f in ("IsWindowVisible", "IsIconic", "IsWindow", "SetForegroundWindow", "BringWindowToTop",
-               "GetWindowTextLengthW"):
-        getattr(user32, _f).argtypes = [wintypes.HWND]
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
-    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
-    _ENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
+    for _name in (
+        "IsWindowVisible", "IsIconic", "IsWindow",
+        "SetForegroundWindow", "BringWindowToTop",
+        "GetWindowTextLengthW",
+    ):
+        getattr(user32, _name).argtypes = [wintypes.HWND]
+
+    user32.GetWindowTextW.argtypes = [
+        wintypes.HWND, wintypes.LPWSTR, ctypes.c_int
+    ]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+    ]
+    user32.GetWindowRect.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.RECT)
+    ]
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.AttachThreadInput.argtypes = [
+        wintypes.DWORD, wintypes.DWORD, wintypes.BOOL
+    ]
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+    ]
+    _ENUM = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+
+
+elif IS_MAC:
+    import Quartz
+    from AppKit import (
+        NSRunningApplication,
+        NSApplicationActivateIgnoringOtherApps,
+    )
+
+
+_norm = apps._norm
+_own = None
+_ocr_pool = ThreadPoolExecutor(1)
+
+
+# ---------------------------------------------------------------------------
+# Common helpers
+# ---------------------------------------------------------------------------
 
 def _need():
-    if not IS_WIN:
-        raise RuntimeError("Desktop control works only on Windows.")
+    """Check optional desktop dependencies and configure PyAutoGUI."""
     try:
-        import mss  # noqa: F401
-        import psutil  # noqa: F401
+        import mss
+        import psutil
         import pyautogui
-        import pyperclip  # noqa: F401
-        from PIL import Image  # noqa: F401
+        import pyperclip
+        from PIL import Image
     except ImportError as e:
         raise RuntimeError(
             f"Desktop control needs extra packages (missing: {e.name}). "
-            "Tell the user to run: pip install -r requirements-desktop.txt"
-        )
+            "Run: pip install -r requirements-desktop.txt"
+        ) from e
+
+    if not (IS_WIN or IS_MAC):
+        raise RuntimeError("Desktop control supports Windows and macOS only.")
+
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0.05
     return pyautogui
 
 
-_norm = apps._norm
-_own = None
-
-
 def _own_pids():
-    """D.A.V.E.'s own process and its parents (the terminal it runs in): never targeted or killed."""
+    """Return D.A.V.E.'s process and its parent processes."""
     global _own
+
     if _own is None:
         import psutil
-        p = psutil.Process()
-        _own = {p.pid} | {a.pid for a in p.parents()}
+
+        process = psutil.Process()
+        _own = {process.pid}
+        _own.update(parent.pid for parent in process.parents())
+
     return _own
 
 
 def _proc_name(pid):
     import psutil
+
     try:
         return psutil.Process(pid).name()
     except Exception:
         return "?"
 
 
-def _windows():
-    """Visible top-level app windows, topmost first."""
+def _score(query, window):
+    title = _norm(window.title)
+    proc = _norm(window.proc).removesuffix(".exe")
+    query = _norm(query).removesuffix(".exe")
+
+    keys = {query}
+    alias = apps.ALIASES.get(_norm(query))
+
+    if alias and not alias.endswith(":"):
+        keys.add(_norm(alias).removesuffix(".exe"))
+
+    best = 0
+
+    for key in keys:
+        if not key:
+            continue
+
+        if key in (title, proc):
+            score = 100
+        elif proc.startswith(key) or title.startswith(key):
+            score = 85
+        elif key in proc or key in title:
+            score = 70
+        else:
+            score = int(
+                50 * max(
+                    difflib.SequenceMatcher(None, key, proc).ratio(),
+                    difflib.SequenceMatcher(None, key, title).ratio(),
+                )
+            )
+
+        best = max(best, score)
+
+    return best
+
+
+def _find(query, windows):
+    scored = [
+        (_score(query, window), -index, window)
+        for index, window in enumerate(windows)
+    ]
+    scored = [item for item in scored if item[0] >= 40]
+    return max(scored)[2] if scored else None
+
+
+def _describe_windows(windows, limit=10):
+    return "; ".join(
+        f"'{w.title[:50]}' ({w.proc}"
+        f"{', minimized' if w.minimized else ''})"
+        for w in windows[:limit]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Window discovery
+# ---------------------------------------------------------------------------
+
+def _mac_windows():
+    """Return visible macOS application windows."""
     found = []
 
-    def cb(h, _):
+    options = (
+        Quartz.kCGWindowListOptionOnScreenOnly
+        | Quartz.kCGWindowListExcludeDesktopElements
+    )
+
+    own = _own_pids()
+    window_list = Quartz.CGWindowListCopyWindowInfo(
+        options, Quartz.kCGNullWindowID
+    ) or []
+
+    for item in window_list:
         try:
-            if not h or not user32.IsWindowVisible(h) or user32.GetWindow(h, 4):  # 4 = GW_OWNER (dialogs, popups)
+            pid = int(item.get("kCGWindowOwnerPID", 0))
+            if not pid or pid in own:
+                continue
+
+            if int(item.get("kCGWindowLayer", 0)) != 0:
+                continue
+
+            proc = (item.get("kCGWindowOwnerName") or "").strip()
+            if not proc:
+                continue
+
+            bounds = item.get("kCGWindowBounds") or {}
+            width = int(bounds.get("Width", 0))
+            height = int(bounds.get("Height", 0))
+
+            if width < 20 or height < 20:
+                continue
+
+            hwnd = int(item.get("kCGWindowNumber", 0))
+            title = (item.get("kCGWindowName") or "").strip() or proc
+
+            found.append(Win(hwnd, title, proc, pid, False))
+
+        except Exception:
+            continue
+
+    return found
+
+
+def _windows():
+    """Return visible top-level application windows."""
+    if IS_MAC:
+        return _mac_windows()
+
+    found = []
+
+    def callback(hwnd, _):
+        try:
+            if (
+                not hwnd
+                or not user32.IsWindowVisible(hwnd)
+                or user32.GetWindow(hwnd, 4)
+            ):
                 return True
-            if user32.GetWindowLongW(h, -20) & 0x80:  # WS_EX_TOOLWINDOW
+
+            if user32.GetWindowLongW(hwnd, -20) & 0x80:
                 return True
+
             cloaked = ctypes.c_int(0)
-            dwmapi.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)  # hidden UWP windows
+            dwmapi.DwmGetWindowAttribute(
+                hwnd, 14, ctypes.byref(cloaked), 4
+            )
+
             if cloaked.value:
                 return True
-            n = user32.GetWindowTextLengthW(h)
-            if not n:
+
+            length = user32.GetWindowTextLengthW(hwnd)
+            if not length:
                 return True
-            buf = ctypes.create_unicode_buffer(n + 1)
-            user32.GetWindowTextW(h, buf, n + 1)
-            title = buf.value.strip()
+
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            title = buffer.value.strip()
+
             if not title or title == "Program Manager":
                 return True
+
             pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-            found.append(Win(h, title, _proc_name(pid.value), pid.value, bool(user32.IsIconic(h))))
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+
+            found.append(
+                Win(
+                    hwnd,
+                    title,
+                    _proc_name(pid.value),
+                    pid.value,
+                    bool(user32.IsIconic(hwnd)),
+                )
+            )
+
         except Exception:
             pass
+
         return True
 
-    user32.EnumWindows(_ENUM(cb), 0)
+    user32.EnumWindows(_ENUM(callback), 0)
     return found
 
 
 def _rect(hwnd):
-    r = wintypes.RECT()
-    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # 9 = real frame bounds
-        user32.GetWindowRect(hwnd, ctypes.byref(r))
-    # keep inside the virtual screen (all monitors)
-    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
-    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
-    left, top = max(r.left, vx), max(r.top, vy)
-    right, bottom = min(r.right, vx + vw), min(r.bottom, vy + vh)
-    return left, top, max(0, right - left), max(0, bottom - top)
+    """Return window bounds as (left, top, width, height)."""
+    if IS_MAC:
+        options = (
+            Quartz.kCGWindowListOptionOnScreenOnly
+            | Quartz.kCGWindowListExcludeDesktopElements
+        )
+
+        for item in Quartz.CGWindowListCopyWindowInfo(
+            options, Quartz.kCGNullWindowID
+        ) or []:
+            if int(item.get("kCGWindowNumber", 0)) == int(hwnd):
+                bounds = item.get("kCGWindowBounds") or {}
+                return (
+                    int(bounds.get("X", 0)),
+                    int(bounds.get("Y", 0)),
+                    int(bounds.get("Width", 0)),
+                    int(bounds.get("Height", 0)),
+                )
+
+        return 0, 0, 0, 0
+
+    rect = wintypes.RECT()
+
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)
+    )
+
+    if result != 0:
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+
+    virtual_x = user32.GetSystemMetrics(76)
+    virtual_y = user32.GetSystemMetrics(77)
+    virtual_width = user32.GetSystemMetrics(78)
+    virtual_height = user32.GetSystemMetrics(79)
+
+    left = max(rect.left, virtual_x)
+    top = max(rect.top, virtual_y)
+    right = min(rect.right, virtual_x + virtual_width)
+    bottom = min(rect.bottom, virtual_y + virtual_height)
+
+    return (
+        left,
+        top,
+        max(0, right - left),
+        max(0, bottom - top),
+    )
 
 
 def _focus(hwnd):
+    """Bring a window's application to the foreground."""
+    if IS_MAC:
+        for window in _mac_windows():
+            if window.hwnd != hwnd:
+                continue
+
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(
+                window.pid
+            )
+
+            if app is None:
+                return False
+
+            return bool(
+                app.activateWithOptions_(
+                    NSApplicationActivateIgnoringOtherApps
+                )
+            )
+
+        return False
+
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    fg = user32.GetForegroundWindow()
-    if fg == hwnd:
+        user32.ShowWindow(hwnd, 9)
+
+    foreground = user32.GetForegroundWindow()
+
+    if foreground == hwnd:
         return True
-    cur = kernel32.GetCurrentThreadId()
-    fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-    if fg_thread:
-        user32.AttachThreadInput(fg_thread, cur, True)
+
+    current_thread = kernel32.GetCurrentThreadId()
+    foreground_thread = (
+        user32.GetWindowThreadProcessId(foreground, None)
+        if foreground else 0
+    )
+
+    if foreground_thread:
+        user32.AttachThreadInput(
+            foreground_thread, current_thread, True
+        )
+
     user32.BringWindowToTop(hwnd)
     user32.SetForegroundWindow(hwnd)
-    if fg_thread:
-        user32.AttachThreadInput(fg_thread, cur, False)
+
+    if foreground_thread:
+        user32.AttachThreadInput(
+            foreground_thread, current_thread, False
+        )
+
     time.sleep(0.25)
-    if user32.GetForegroundWindow() != hwnd:  # Windows refused: the Alt-key trick unlocks it
+
+    if user32.GetForegroundWindow() != hwnd:
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.25)
+
     return user32.GetForegroundWindow() == hwnd
 
 
-def _score(query, w: Win):
-    title, proc = _norm(w.title), _norm(w.proc).removesuffix(".exe")
-    best = 0
-    keys = {_norm(query).removesuffix(".exe")}
-    alias = apps.ALIASES.get(_norm(query))
-    if alias and not alias.endswith(":"):
-        keys.add(_norm(alias).removesuffix(".exe"))
-    for k in keys:
-        if not k:
+def guess_window(text):
+    """Guess which open application window a user request refers to."""
+    tokens = set()
+
+    for token in re.findall(r"[\w+#]+", _norm(text)):
+        if len(token) < 3:
             continue
-        if k in (title, proc):
-            s = 100
-        elif proc.startswith(k) or title.startswith(k):
-            s = 85
-        elif k in proc or k in title:
-            s = 70
-        else:
-            s = int(50 * max(difflib.SequenceMatcher(None, k, proc).ratio(),
-                             difflib.SequenceMatcher(None, k, title).ratio()))
-        best = max(best, s)
-    return best
+
+        tokens.add(token)
+
+        alias = apps.ALIASES.get(token)
+        if alias and not alias.endswith(":"):
+            tokens.add(_norm(alias).removesuffix(".exe"))
+
+    own = _own_pids()
+
+    for window in _windows():
+        if window.pid in own:
+            continue
+
+        title_words = set(
+            re.findall(r"[\w+#]+", _norm(window.title))
+        )
+        proc = _norm(window.proc).removesuffix(".exe")
+
+        if any(
+            token in title_words or proc.startswith(token)
+            for token in tokens
+        ):
+            return window
+
+    return None
 
 
-def _find(query, wins):
-    scored = [(_score(query, w), -i, w) for i, w in enumerate(wins)]
-    scored = [s for s in scored if s[0] >= 40]
-    return max(scored)[2] if scored else None
-
-
-def _describe_windows(wins, limit=10):
-    return "; ".join(f"'{w.title[:50]}' ({w.proc}{', minimized' if w.minimized else ''})" for w in wins[:limit])
-
-
-# ---------------------------------------------------------------- reading the screen
+# ---------------------------------------------------------------------------
+# Screen reading: Windows UI Automation
+# ---------------------------------------------------------------------------
 
 def _uia_items(hwnd, box, budget=2.5):
-    """Named controls of the window via UI Automation (optional: needs pywinauto)."""
+    """Read named UI controls using Windows UI Automation."""
+    if not IS_WIN:
+        return []
+
     try:
         from pywinauto.uia_element_info import UIAElementInfo
     except ImportError:
         return []
+
     left, top, width, height = box
-    out, deadline = [], time.time() + budget
+    output = []
+    deadline = time.time() + budget
+
     try:
         queue = [(UIAElementInfo(int(hwnd)), 0)]
     except Exception:
         return []
-    while queue and time.time() < deadline and len(out) < 250:
-        el, depth = queue.pop(0)
+
+    while queue and time.time() < deadline and len(output) < 250:
+        element, depth = queue.pop(0)
+
         try:
-            kids = el.children()
+            children = element.children()
         except Exception:
             continue
-        for k in kids:
+
+        for child in children:
             if depth < 25:
-                queue.append((k, depth + 1))
+                queue.append((child, depth + 1))
+
             try:
-                ct, name = k.control_type, (k.name or "").strip()
-                if ct not in KEEP_UIA or not name or len(name) > 120 or k._element.CurrentIsOffscreen:
+                control_type = child.control_type
+                name = (child.name or "").strip()
+
+                if (
+                    control_type not in KEEP_UIA
+                    or not name
+                    or len(name) > 120
+                    or child._element.CurrentIsOffscreen
+                ):
                     continue
-                r = k.rectangle
-                cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
-                if r.right - r.left < 2 or not (left <= cx < left + width and top <= cy < top + height):
+
+                rect = child.rectangle
+                x = (rect.left + rect.right) // 2
+                y = (rect.top + rect.bottom) // 2
+
+                if (
+                    rect.right - rect.left < 2
+                    or not left <= x < left + width
+                    or not top <= y < top + height
+                ):
                     continue
-                out.append(Item(ct.lower(), name, cx, cy, None))
+
+                output.append(
+                    Item(control_type.lower(), name, x, y, None)
+                )
+
             except Exception:
                 continue
-    return out
 
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Screenshots and OCR
+# ---------------------------------------------------------------------------
 
 def _screenshot(box):
-    """Grab the window area, save it for OCR/vision. Returns the scale used (OCR max size is limited)."""
+    """Capture a window and save it to SHOT."""
     import mss
     from PIL import Image
+
     left, top, width, height = box
-    with mss.mss() as s:
-        raw = s.grab({"left": left, "top": top, "width": width, "height": height})
-    img = Image.frombytes("RGB", raw.size, raw.rgb)
-    scale = min(2.0, 2500 / max(width, height))  # small UI text is read better when enlarged
+
+    with mss.mss() as screen:
+        raw = screen.grab({
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+        })
+
+    image = Image.frombytes("RGB", raw.size, raw.rgb)
+
+    scale = min(2.0, 2500 / max(width, height))
+
     if abs(scale - 1) > 0.05:
-        img = img.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.LANCZOS)
-    img.save(SHOT)
+        image = image.resize(
+            (
+                max(1, int(width * scale)),
+                max(1, int(height * scale)),
+            ),
+            Image.LANCZOS,
+        )
+
+    image.save(SHOT)
     return scale
 
 
 async def _ocr_async(path):
-    from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat
+    """Run the built-in Windows OCR engine."""
+    from winrt.windows.graphics.imaging import (
+        BitmapAlphaMode,
+        BitmapDecoder,
+        BitmapPixelFormat,
+    )
     from winrt.windows.media.ocr import OcrEngine
     from winrt.windows.storage import FileAccessMode, StorageFile
+
     engine = OcrEngine.try_create_from_user_profile_languages()
+
     if engine is None:
-        raise RuntimeError("Windows OCR has no language installed")
-    f = await StorageFile.get_file_from_path_async(path)
-    stream = await f.open_async(FileAccessMode.READ)
+        raise RuntimeError("Windows OCR has no language installed.")
+
+    file = await StorageFile.get_file_from_path_async(path)
+    stream = await file.open_async(FileAccessMode.READ)
     decoder = await BitmapDecoder.create_async(stream)
-    bmp = await decoder.get_software_bitmap_async(BitmapPixelFormat.BGRA8, BitmapAlphaMode.PREMULTIPLIED)
-    result = await engine.recognize_async(bmp)
-    lines = []
-    for line in result.lines:
-        lines.append([(w.text, w.bounding_rect.x, w.bounding_rect.y, w.bounding_rect.width, w.bounding_rect.height)
-                      for w in line.words])
-    return lines
+
+    bitmap = await decoder.get_software_bitmap_async(
+        BitmapPixelFormat.BGRA8,
+        BitmapAlphaMode.PREMULTIPLIED,
+    )
+
+    result = await engine.recognize_async(bitmap)
+
+    return [
+        [
+            (
+                word.text,
+                word.bounding_rect.x,
+                word.bounding_rect.y,
+                word.bounding_rect.width,
+                word.bounding_rect.height,
+            )
+            for word in line.words
+        ]
+        for line in result.lines
+    ]
 
 
-_ocr_pool = ThreadPoolExecutor(1)  # own thread: WinRT and UI Automation want different COM settings
+def _mac_ocr_items(box):
+    """Recognize text in the screenshot using Apple's Vision framework."""
+    import Vision
+    from Foundation import NSURL
+    from Quartz import (
+        CGImageSourceCreateWithURL,
+        CGImageSourceCreateImageAtIndex,
+    )
+
+    url = NSURL.fileURLWithPath_(str(SHOT.resolve()))
+    source = CGImageSourceCreateWithURL(url, None)
+
+    if source is None:
+        raise RuntimeError("Could not load screenshot for OCR.")
+
+    image = CGImageSourceCreateImageAtIndex(source, 0, None)
+
+    if image is None:
+        raise RuntimeError("Could not decode screenshot for OCR.")
+
+    request = Vision.VNRecognizeTextRequest.alloc().init()
+    request.setRecognitionLevel_(1)
+    request.setRecognitionLanguages_(["ru-RU", "en-US"])
+
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
+        image, {}
+    )
+
+    success, error = handler.performRequests_error_([request], None)
+
+    if not success:
+        raise RuntimeError(str(error))
+
+    left, top, width, height = box
+    output = []
+
+    for observation in request.results() or []:
+        candidates = observation.topCandidates_(1)
+
+        if not candidates:
+            continue
+
+        text = str(candidates[0].string())
+        rect = observation.boundingBox()
+
+        x = left + (
+            rect.origin.x + rect.size.width / 2
+        ) * width
+
+        y = top + (
+            1 - rect.origin.y - rect.size.height / 2
+        ) * height
+
+        output.append(
+            Item("text", text, int(x), int(y), None)
+        )
+
+    return output
 
 
 def _ocr_items(box, scale):
+    """Read screenshot text using the operating system's OCR."""
+    if IS_MAC:
+        try:
+            return _mac_ocr_items(box)
+        except Exception as error:
+            print(
+                f"[desktop] macOS OCR failed: {error}",
+                flush=True,
+            )
+            return None
+
     try:
-        lines = _ocr_pool.submit(lambda: asyncio.run(_ocr_async(str(SHOT.resolve())))).result(timeout=30)
+        lines = _ocr_pool.submit(
+            lambda: asyncio.run(_ocr_async(str(SHOT.resolve())))
+        ).result(timeout=30)
+
     except ImportError:
         return None
-    except Exception as e:
-        print(f"[desktop] OCR failed: {e}", flush=True)
+
+    except Exception as error:
+        print(
+            f"[desktop] Windows OCR failed: {error}",
+            flush=True,
+        )
         return None
+
     left, top = box[0], box[1]
-    out = []
+    output = []
+
     for words in lines:
         if not words:
             continue
-        abs_words = [(t, left + x / scale, top + y / scale, w / scale, h / scale) for t, x, y, w, h in words]
-        text = " ".join(t for t, *_ in abs_words)
-        x0 = min(x for _, x, _, _, _ in abs_words)
-        x1 = max(x + w for _, x, _, w, _ in abs_words)
-        y0 = min(y for _, _, y, _, _ in abs_words)
-        y1 = max(y + h for _, _, y, _, h in abs_words)
-        out.append(Item("text", text, int((x0 + x1) / 2), int((y0 + y1) / 2), abs_words))
-    return out
+
+        absolute_words = [
+            (
+                text,
+                left + x / scale,
+                top + y / scale,
+                width / scale,
+                height / scale,
+            )
+            for text, x, y, width, height in words
+        ]
+
+        text = " ".join(word[0] for word in absolute_words)
+
+        x0 = min(word[1] for word in absolute_words)
+        x1 = max(word[1] + word[3] for word in absolute_words)
+        y0 = min(word[2] for word in absolute_words)
+        y1 = max(word[2] + word[4] for word in absolute_words)
+
+        output.append(
+            Item(
+                "text",
+                text,
+                int((x0 + x1) / 2),
+                int((y0 + y1) / 2),
+                absolute_words,
+            )
+        )
+
+    return output
 
 
 def _vision(question):
+    """Optionally describe the screenshot using an Ollama vision model."""
     try:
         import ollama
-        prompt = ("This is a screenshot of an app window on the user's PC. In 3-5 short sentences: which app and "
-                  "which screen/page it is, whether the user is logged in, any dialog/error, the main buttons. ")
+
+        prompt = (
+            "This is a screenshot of an app window on the user's computer. "
+            "In 3-5 short sentences, identify the app and page, any dialog "
+            "or error, and the main visible buttons. "
+        )
+
         if question:
             prompt += f"Also answer: {question}"
-        r = ollama.chat(model=VISION_MODEL, messages=[{"role": "user", "content": prompt, "images": [str(SHOT)]}],
-                        keep_alive="5m")
-        return (r.message.content or "").strip()[:900]
-    except Exception as e:
-        return f"(vision model failed: {str(e)[:120]})"
 
+        response = ollama.chat(
+            model=VISION_MODEL,
+            messages=[{
+                "role": "user",
+                "content": prompt,
+                "images": [str(SHOT)],
+            }],
+            keep_alive="5m",
+        )
+
+        return (response.message.content or "").strip()[:900]
+
+    except Exception as error:
+        return f"(vision model failed: {str(error)[:120]})"
+
+
+# ---------------------------------------------------------------------------
+# Combining and locating screen elements
+# ---------------------------------------------------------------------------
 
 def _merge(uia, ocr):
     items = list(uia)
-    for o in ocr or []:
-        n = _norm(o.text)
-        if any(_norm(u.text) == n and abs(u.x - o.x) < 60 and abs(u.y - o.y) < 30 for u in uia):
-            continue  # already known from UI Automation
-        items.append(o)
-    items.sort(key=lambda i: (i.y // 12, i.x))  # reading order: top to bottom, left to right
+
+    for element in ocr or []:
+        normalized = _norm(element.text)
+
+        duplicate = any(
+            _norm(existing.text) == normalized
+            and abs(existing.x - element.x) < 60
+            and abs(existing.y - element.y) < 30
+            for existing in uia
+        )
+
+        if not duplicate:
+            items.append(element)
+
+    items.sort(key=lambda item: (item.y // 12, item.x))
     return items[:MAX_ITEMS]
 
 
 def _locate(query, items):
-    """Find an item by its visible text; for OCR lines point at the matching words, not the line centre."""
-    q = _norm(query)
-    if not q:
+    """Find a screen element by its visible text."""
+    query = _norm(query)
+
+    if not query:
         return None
+
     best = None
-    for it in items:
-        t = _norm(it.text)
-        score = 100 if t == q else 80 if t.startswith(q) else 60 if q in t else 0
+
+    for item in items:
+        text = _norm(item.text)
+
+        score = (
+            100 if text == query
+            else 80 if text.startswith(query)
+            else 60 if query in text
+            else 0
+        )
+
         if not score:
             continue
-        x, y, label = it.x, it.y, it.text
-        if it.words and t != q:
-            ws = it.words
-            run = next((ws[i:i + n] for n in range(1, len(ws) + 1) for i in range(len(ws) - n + 1)
-                        if q in _norm(" ".join(w[0] for w in ws[i:i + n]))), None)  # shortest run of words
-            if run:
-                x = int((min(w[1] for w in run) + max(w[1] + w[3] for w in run)) / 2)
-                y = int((min(w[2] for w in run) + max(w[2] + w[4] for w in run)) / 2)
-                label = " ".join(w[0] for w in run)
-        cand = (score, -len(t), it.kind != "text", x, y, label)
-        if best is None or cand > best:
-            best = cand
+
+        x, y, label = item.x, item.y, item.text
+
+        if item.words and text != query:
+            words = item.words
+            matching_run = None
+
+            for count in range(1, len(words) + 1):
+                for start in range(len(words) - count + 1):
+                    run = words[start:start + count]
+                    combined = _norm(" ".join(word[0] for word in run))
+
+                    if query in combined:
+                        matching_run = run
+                        break
+
+                if matching_run:
+                    break
+
+            if matching_run:
+                x = int(
+                    (
+                        min(word[1] for word in matching_run)
+                        + max(word[1] + word[3] for word in matching_run)
+                    ) / 2
+                )
+
+                y = int(
+                    (
+                        min(word[2] for word in matching_run)
+                        + max(word[2] + word[4] for word in matching_run)
+                    ) / 2
+                )
+
+                label = " ".join(word[0] for word in matching_run)
+
+        candidate = (
+            score,
+            -len(text),
+            item.kind != "text",
+            x,
+            y,
+            label,
+        )
+
+        if best is None or candidate > best:
+            best = candidate
+
     return (best[3], best[4], best[5]) if best else None
 
 
-def guess_window(text):
-    """The open app window the user's request talks about ('зайди в мой профиль steam' -> Steam), or None."""
-    if not IS_WIN:
-        return None
-    tokens = set()
-    for t in re.findall(r"[\w+#]+", _norm(text)):
-        if len(t) >= 3:
-            tokens.add(t)
-            alias = apps.ALIASES.get(t)
-            if alias and not alias.endswith(":"):
-                tokens.add(_norm(alias).removesuffix(".exe"))
-    own = _own_pids()
-    for w in _windows():  # topmost first
-        if w.pid in own:
-            continue
-        title_words = set(re.findall(r"[\w+#]+", _norm(w.title)))
-        proc = _norm(w.proc).removesuffix(".exe")
-        if any(t in title_words or proc.startswith(t) for t in tokens):
-            return w
-    return None
-
-
-# ---------------------------------------------------------------- the tools
+# ---------------------------------------------------------------------------
+# Desktop tools
+# ---------------------------------------------------------------------------
 
 class Desktop:
     def __init__(self):
         self.reset()
 
     def reset(self):
-        """Called at the start of every user request: forget the previous target window."""
+        """Forget the previously selected window."""
         self.target = None
         self.items = []
 
-    # which window are we working with?
     def _target_window(self, name=""):
-        wins = _windows()
+        windows = _windows()
         own = _own_pids()
+
+        usable = [
+            window for window in windows
+            if window.pid not in own
+        ]
+
         if name:
-            w = _find(name, [w for w in wins if w.pid not in own])
-            if not w:
-                raise LookupError(f"No open window matches '{name}'. Open windows: {_describe_windows(wins)}. "
-                                  "If the app is not running, use open_app.")
-            return w
-        if self.target and user32.IsWindow(self.target.hwnd):
-            return self.target
-        for w in wins:  # the app the user looks at: topmost window that is not D.A.V.E.'s own terminal
-            if w.pid not in own and not w.minimized:
-                return w
-        raise LookupError("No app window is open.")
+            window = _find(name, usable)
+
+            if not window:
+                raise LookupError(
+                    f"No open window matches '{name}'. "
+                    f"Open windows: {_describe_windows(usable)}. "
+                    "If the app is not running, use open_app."
+                )
+
+            return window
+
+        if self.target:
+            if IS_MAC:
+                if any(
+                    window.hwnd == self.target.hwnd
+                    for window in usable
+                ):
+                    return self.target
+
+            elif user32.IsWindow(self.target.hwnd):
+                return self.target
+
+        for window in usable:
+            if not window.minimized:
+                return window
+
+        raise LookupError(
+            "No app window is open. Open an application and try again."
+        )
 
     def _activate(self, name=""):
-        w = self._target_window(name)
-        _focus(w.hwnd)
-        self.target = w
-        return w
+        window = self._target_window(name)
+        _focus(window.hwnd)
+        self.target = window
+        return window
 
     def list_windows(self):
         _need()
+
         own = _own_pids()
-        wins = [w for w in _windows() if w.pid not in own]
-        if not wins:
-            return "No app windows are open."
+        windows = [
+            window for window in _windows()
+            if window.pid not in own
+        ]
+
+        if not windows:
+            return (
+                "No app windows are open. "
+                "Open another application and try again."
+            )
+
         return "Open windows (topmost first):\n" + "\n".join(
-            f"- '{w.title}' ({w.proc}{', minimized' if w.minimized else ''})" for w in wins[:30])
+            f"- '{window.title}' ({window.proc}"
+            f"{', minimized' if window.minimized else ''})"
+            for window in windows[:30]
+        )
 
     def switch_window(self, name):
         _need()
-        w = self._target_window(name)
-        ok = _focus(w.hwnd)
-        self.target = w
-        return f"Switched to '{w.title}' ({w.proc})." + ("" if ok else " (Windows may have only flashed it in the taskbar.)")
+
+        window = self._target_window(name)
+        success = _focus(window.hwnd)
+        self.target = window
+
+        if success:
+            return f"Switched to '{window.title}' ({window.proc})."
+
+        return (
+            f"Requested activation of '{window.title}' ({window.proc}), "
+            "but the operating system did not confirm focus."
+        )
 
     def screen_read(self, window="", question=""):
         _need()
-        w = self._activate(window)
+
+        selected = self._activate(window)
         time.sleep(0.2)
-        box = _rect(w.hwnd)
+
+        box = _rect(selected.hwnd)
+
         if box[2] < 20 or box[3] < 20:
-            return f"Window '{w.title}' is not visible on screen."
-        uia = _uia_items(w.hwnd, box)
+            return f"Window '{selected.title}' is not visible on screen."
+
+        uia = _uia_items(selected.hwnd, box)
         scale = _screenshot(box)
         ocr = _ocr_items(box, scale)
-        self.items = _merge(uia, ocr)
-        others = [x for x in _windows() if x.pid not in _own_pids() and x.hwnd != w.hwnd]
-        out = [f"ACTIVE WINDOW: '{w.title}' ({w.proc})"]
-        if others:
-            out.append(f"Other windows: {_describe_windows(others, 6)}")
-        if VISION_MODEL:
-            out.append("WHAT IS SHOWN: " + _vision(question))
-        if not self.items:
-            hint = " (install the OCR packages from requirements-desktop.txt)" if ocr is None else ""
-            out.append(f"No readable text found in the window{hint}.")
-        else:
-            out.append("ON SCREEN (click by number or by text):")
-            for i, it in enumerate(self.items, 1):
-                kind = "" if it.kind == "text" else f"{it.kind} "
-                out.append(f"[{i}] {kind}'{it.text[:90]}'")
-        text = "\n".join(out)[:3700]
-        return text + ("\nNEXT: choose the item that leads to the user's goal and call click with its number "
-                       "(menus are often behind the user's name or avatar). Do not ask the user for things you can find here.")
 
-    def click(self, target, button="left", double="false", confirm=lambda q: False):
+        self.items = _merge(uia, ocr)
+
+        others = [
+            item for item in _windows()
+            if item.pid not in _own_pids()
+            and item.hwnd != selected.hwnd
+        ]
+
+        output = [
+            f"ACTIVE WINDOW: '{selected.title}' ({selected.proc})"
+        ]
+
+        if others:
+            output.append(
+                f"Other windows: {_describe_windows(others, 6)}"
+            )
+
+        if VISION_MODEL:
+            output.append("WHAT IS SHOWN: " + _vision(question))
+
+        if not self.items:
+            hint = (
+                " (check screen recording permissions and OCR dependencies)"
+                if ocr is None else ""
+            )
+            output.append(f"No readable text found in the window{hint}.")
+
+        else:
+            output.append("ON SCREEN (click by number or visible text):")
+
+            for index, item in enumerate(self.items, 1):
+                kind = "" if item.kind == "text" else f"{item.kind} "
+                output.append(
+                    f"[{index}] {kind}'{item.text[:90]}'"
+                )
+
+        result = "\n".join(output)[:3700]
+
+        return result + (
+            "\nNEXT: choose the item that leads to the user's goal "
+            "and call click with its number or visible text. "
+            "Call screen_read again after actions."
+        )
+
+    def click(
+        self,
+        target,
+        button="left",
+        double="false",
+        confirm=lambda question: False,
+    ):
         pyautogui = _need()
+
         target = str(target or "").strip().strip("'\"«»")
+
         if not target:
-            return "Error: click needs 'target' (a number from screen_read, visible text, or 'x,y')."
-        w = self._activate()
-        m_num = re.fullmatch(r"\[?(\d+)\]?", target)
-        m_xy = re.fullmatch(r"(-?\d+)\s*[,; ]\s*(-?\d+)", target)
-        if m_num and not m_xy:
-            n = int(m_num.group(1))
+            return (
+                "Error: click needs 'target' "
+                "(a number, visible text, or 'x,y')."
+            )
+
+        window = self._activate()
+
+        number_match = re.fullmatch(r"\[?(\d+)\]?", target)
+        coords_match = re.fullmatch(
+            r"(-?\d+)\s*[,; ]\s*(-?\d+)", target
+        )
+
+        if number_match and not coords_match:
+            number = int(number_match.group(1))
+
             if not self.items:
-                return "Error: call screen_read first, then click by the number it shows."
-            if not 1 <= n <= len(self.items):
-                return f"Error: there is no item [{n}]; the last screen_read had {len(self.items)} items."
-            it = self.items[n - 1]
-            x, y, label = it.x, it.y, it.text
-        elif m_xy:
-            x, y, label = int(m_xy.group(1)), int(m_xy.group(2)), f"point {m_xy.group(1)},{m_xy.group(2)}"
+                return "Error: call screen_read first."
+
+            if not 1 <= number <= len(self.items):
+                return (
+                    f"Error: there is no item [{number}]. "
+                    f"The last screen_read had {len(self.items)} items."
+                )
+
+            item = self.items[number - 1]
+            x, y, label = item.x, item.y, item.text
+
+        elif coords_match:
+            x = int(coords_match.group(1))
+            y = int(coords_match.group(2))
+            label = f"point {x},{y}"
+
         else:
             hit = _locate(target, self.items)
-            if not hit:  # the screen may have changed: look again
+
+            if not hit:
                 self.screen_read()
                 hit = _locate(target, self.items)
+
             if not hit:
-                close = difflib.get_close_matches(_norm(target), [_norm(i.text) for i in self.items], n=5, cutoff=0.4)
-                hint = f" Similar: {', '.join(close)}." if close else ""
-                return f"Error: '{target}' is not visible in '{w.title}'.{hint} Call screen_read to see what is there."
+                similar = difflib.get_close_matches(
+                    _norm(target),
+                    [_norm(item.text) for item in self.items],
+                    n=5,
+                    cutoff=0.4,
+                )
+
+                hint = f" Similar: {', '.join(similar)}." if similar else ""
+
+                return (
+                    f"Error: '{target}' is not visible in "
+                    f"'{window.title}'.{hint} Call screen_read."
+                )
+
             x, y, label = hit
-        if RISKY.search(label) and not confirm(f"Click '{label}' in '{w.title}'?"):
-            return "User declined."
-        _focus(w.hwnd)
-        clicks = 2 if str(double).lower() in ("true", "1", "yes", "да") else 1
-        btn = "right" if str(button).lower() in ("right", "правая", "правой") else "left"
-        pyautogui.click(x, y, clicks=clicks, button=btn)
+
+        if RISKY.search(label):
+            if not confirm(f"Click '{label}' in '{window.title}'?"):
+                return "User declined."
+
+        _focus(window.hwnd)
+
+        clicks = (
+            2 if str(double).lower() in ("true", "1", "yes", "да")
+            else 1
+        )
+
+        mouse_button = (
+            "right"
+            if str(button).lower() in ("right", "правая", "правой")
+            else "left"
+        )
+
+        pyautogui.click(
+            x,
+            y,
+            clicks=clicks,
+            button=mouse_button,
+        )
+
         time.sleep(0.7)
-        self.items = []  # the screen has probably changed
-        return f"Clicked '{label}' in '{w.title}'. Call screen_read to see the result."
+        self.items = []
+
+        return (
+            f"Clicked '{label}' in '{window.title}'. "
+            "Call screen_read to see the result."
+        )
 
     def type_text(self, text, enter="false", window=""):
         pyautogui = _need()
         import pyperclip
+
         if text is None or text == "":
             return "Error: type_text needs 'text'."
-        w = self._activate(window)
+
+        selected = self._activate(window)
+
         try:
-            old = pyperclip.paste()
+            old_clipboard = pyperclip.paste()
         except Exception:
-            old = None
-        pyperclip.copy(str(text))  # paste instead of typing: works with any keyboard layout and Cyrillic
+            old_clipboard = None
+
+        pyperclip.copy(str(text))
         time.sleep(0.05)
-        pyautogui.hotkey("ctrl", "v")
+
+        shortcut = "command" if IS_MAC else "ctrl"
+        pyautogui.hotkey(shortcut, "v")
+
         time.sleep(0.2)
-        if str(enter).lower() in ("true", "1", "yes", "да"):
+
+        should_enter = str(enter).lower() in (
+            "true", "1", "yes", "да"
+        )
+
+        if should_enter:
             pyautogui.press("enter")
             time.sleep(0.4)
-        if old is not None:
+
+        if old_clipboard is not None:
             try:
-                pyperclip.copy(old)
+                pyperclip.copy(old_clipboard)
             except Exception:
                 pass
+
         self.items = []
-        return f"Typed {len(str(text))} characters into '{w.title}'" + (" and pressed Enter." if str(enter).lower() in ("true", "1", "yes", "да") else ".")
+
+        suffix = " and pressed Enter." if should_enter else "."
+        return (
+            f"Typed {len(str(text))} characters into "
+            f"'{selected.title}'{suffix}"
+        )
 
     def press_keys(self, keys, window=""):
         pyautogui = _need()
-        combos = [c for c in re.split(r"[\s,]+", (keys or "").strip().lower()) if c]
+
+        combos = [
+            combo
+            for combo in re.split(r"[\s,]+", (keys or "").strip().lower())
+            if combo
+        ]
+
         if not combos:
-            return "Error: press_keys needs 'keys', e.g. 'ctrl+t', 'alt+tab', 'enter', 'tab tab enter'."
+            return (
+                "Error: press_keys needs 'keys', "
+                "e.g. 'ctrl+t', 'cmd+c', 'alt+tab', 'enter'."
+            )
+
         parsed = []
+
         for combo in combos:
-            parts = [KEY_NAMES.get(p, p) for p in combo.split("+") if p]
-            bad = [p for p in parts if p not in pyautogui.KEYBOARD_KEYS]
-            if bad:
-                return f"Error: unknown key(s) {bad}. Use names like ctrl, alt, shift, win, enter, esc, tab, f5, a."
+            parts = []
+
+            for part in combo.split("+"):
+                if not part:
+                    continue
+
+                key = KEY_NAMES.get(part, part)
+
+                if IS_MAC:
+                    if key in ("cmd", "win", "windows"):
+                        key = "command"
+                else:
+                    if key == "cmd":
+                        key = "win"
+
+                parts.append(key)
+
+            invalid = [
+                key for key in parts
+                if key not in pyautogui.KEYBOARD_KEYS
+            ]
+
+            if invalid:
+                return (
+                    f"Error: unknown key(s) {invalid}. "
+                    "Examples: ctrl, cmd, alt, shift, enter, esc, tab, f5."
+                )
+
             parsed.append(parts)
-        w = self._activate(window)
+
+        selected = self._activate(window)
+
         for parts in parsed:
-            pyautogui.hotkey(*parts) if len(parts) > 1 else pyautogui.press(parts[0])
+            if len(parts) > 1:
+                pyautogui.hotkey(*parts)
+            else:
+                pyautogui.press(parts[0])
+
             time.sleep(0.15)
+
         time.sleep(0.4)
         self.items = []
-        return f"Pressed {keys} in '{w.title}'."
+
+        return f"Pressed {keys} in '{selected.title}'."
 
     def scroll(self, direction="down", amount="5", window=""):
         pyautogui = _need()
-        w = self._activate(window)
-        left, top, width, height = _rect(w.hwnd)
+        selected = self._activate(window)
+
+        left, top, width, height = _rect(selected.hwnd)
+
         try:
-            n = max(1, min(int(amount), 50))
+            count = max(1, min(int(amount), 50))
         except (TypeError, ValueError):
-            n = 5
-        sign = 1 if str(direction).lower() in ("up", "вверх") else -1
-        pyautogui.moveTo(left + width // 2, top + height // 2)
-        pyautogui.scroll(sign * n * 120)  # one wheel notch = 120
+            count = 5
+
+        sign = (
+            1 if str(direction).lower() in ("up", "вверх")
+            else -1
+        )
+
+        pyautogui.moveTo(
+            left + width // 2,
+            top + height // 2,
+        )
+
+        pyautogui.scroll(sign * count)
+
         time.sleep(0.4)
         self.items = []
-        return f"Scrolled {'up' if sign > 0 else 'down'} in '{w.title}'."
 
-    def close_app(self, name, force="false", confirm=lambda q: False):
+        return (
+            f"Scrolled {'up' if sign > 0 else 'down'} "
+            f"in '{selected.title}'."
+        )
+
+    def close_app(
+        self,
+        name,
+        force="false",
+        confirm=lambda question: False,
+    ):
         _need()
         import psutil
-        wins = _windows()
+
+        windows = _windows()
         own = _own_pids()
-        w = _find(name, wins)
-        if not w:
-            return f"Error: no open window matches '{name}'. Open windows: {_describe_windows([x for x in wins if x.pid not in own])}."
-        if w.pid in own:
-            return "Error: that is the window D.A.V.E. itself runs in, it will not be closed."
-        proc = w.proc
-        if str(force).lower() in ("true", "1", "yes", "да"):
-            if proc.lower() in PROTECTED:
-                return f"Error: {proc} is a system process and will not be killed."
-            if not confirm(f"Force-quit {proc} ('{w.title}')? Unsaved data in it will be lost."):
+
+        usable = [
+            window for window in windows
+            if window.pid not in own
+        ]
+
+        selected = _find(name, usable)
+
+        if not selected:
+            return (
+                f"Error: no open window matches '{name}'. "
+                f"Open windows: {_describe_windows(usable)}."
+            )
+
+        if selected.pid in own:
+            return (
+                "Error: that is the window D.A.V.E. itself runs in; "
+                "it will not be closed."
+            )
+
+        process_name = selected.proc
+        force_quit = str(force).lower() in (
+            "true", "1", "yes", "да"
+        )
+
+        if process_name.lower() in PROTECTED:
+            return (
+                f"Error: {process_name} is a protected system process."
+            )
+
+        if force_quit:
+            if not confirm(
+                f"Force-quit {process_name} ('{selected.title}')? "
+                "Unsaved data may be lost."
+            ):
                 return "User declined."
+
+            if IS_MAC:
+                app = (
+                    NSRunningApplication
+                    .runningApplicationWithProcessIdentifier_(
+                        selected.pid
+                    )
+                )
+
+                if app is None:
+                    return (
+                        f"Error: application {process_name} "
+                        "is no longer running."
+                    )
+
+                success = app.forceTerminate()
+
+                return (
+                    f"Force-quit requested for {process_name}."
+                    if success
+                    else f"Could not force-quit {process_name}."
+                )
+
             try:
-                p = psutil.Process(w.pid)
-                for c in p.children(recursive=True):
-                    c.kill()
-                p.kill()
+                process = psutil.Process(selected.pid)
+
+                for child in process.children(recursive=True):
+                    child.kill()
+
+                process.kill()
+
             except psutil.NoSuchProcess:
                 pass
-            except Exception as e:
-                return f"Error: could not quit {proc}: {e}"
-            return f"Quit {proc} completely."
-        same = [x for x in wins if x.pid == w.pid]
-        for x in same:
-            user32.PostMessageW(x.hwnd, 0x0010, 0, 0)  # WM_CLOSE: like pressing the X button
+
+            except Exception as error:
+                return (
+                    f"Error: could not quit {process_name}: {error}"
+                )
+
+            return f"Quit {process_name} completely."
+
+        if not confirm(
+            f"Close '{selected.title}' ({process_name})?"
+        ):
+            return "User declined."
+
+        if IS_MAC:
+            app = (
+                NSRunningApplication
+                .runningApplicationWithProcessIdentifier_(
+                    selected.pid
+                )
+            )
+
+            if app is None:
+                return (
+                    f"Error: application {process_name} "
+                    "is no longer running."
+                )
+
+            success = app.terminate()
+
+            return (
+                f"Requested quit for {process_name}."
+                if success
+                else f"Could not request quit for {process_name}."
+            )
+
+        same_process = [
+            window for window in windows
+            if window.pid == selected.pid
+        ]
+
+        for window in same_process:
+            user32.PostMessageW(
+                window.hwnd,
+                0x0010,
+                0,
+                0,
+            )
+
         time.sleep(1.5)
-        left = [x for x in _windows() if x.pid == w.pid]
-        if left:
-            return (f"Asked '{w.title}' ({proc}) to close, but a window is still open - probably a "
-                    "'save changes?' dialog. Call screen_read to see it.")
-        if psutil.pid_exists(w.pid):
-            return (f"Closed the window of {proc}, but the program keeps running in the background "
-                    "(tray icon). To quit it completely call close_app with force=true.")
-        return f"Closed {proc}."
+
+        remaining = [
+            window for window in _windows()
+            if window.pid == selected.pid
+        ]
+
+        if remaining:
+            return (
+                f"Asked '{selected.title}' ({process_name}) to close, "
+                "but a window is still open. It may be showing a "
+                "save-changes dialog. Call screen_read."
+            )
+
+        if psutil.pid_exists(selected.pid):
+            return (
+                f"Closed the window of {process_name}, but the "
+                "program is still running in the background."
+            )
+
+        return f"Closed {process_name}."
