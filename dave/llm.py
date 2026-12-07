@@ -9,12 +9,25 @@ from .config import (
     LLM_PROVIDER,
     MODEL,
     THINK,
-    NUM_CTX,
     LLAMA_BASE_URL,
     LLAMA_MODEL,
 )
 
 _client = None
+
+
+def _parse_arguments(arguments):
+    if isinstance(arguments, str):
+        result = json.loads(arguments or "{}")
+    elif isinstance(arguments, dict):
+        result = arguments
+    else:
+        result = dict(arguments or {})
+
+    if not isinstance(result, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+
+    return result
 
 
 def _ollama_messages(messages):
@@ -31,14 +44,12 @@ def _ollama_messages(messages):
                 function = call["function"]
                 tool_names[call["id"]] = function["name"]
 
-                arguments = function["arguments"]
-                if isinstance(arguments, str):
-                    arguments = json.loads(arguments)
-
                 calls.append({
                     "function": {
                         "name": function["name"],
-                        "arguments": arguments,
+                        "arguments": _parse_arguments(
+                            function["arguments"]
+                        ),
                     }
                 })
 
@@ -53,9 +64,41 @@ def _ollama_messages(messages):
                 "role": "tool",
                 "tool_name": (
                     message.get("name")
-                    or tool_names.get(message.get("tool_call_id"), "")
+                    or message.get("tool_name")
+                    or tool_names.get(
+                        message.get("tool_call_id"), ""
+                    )
                 ),
-                "content": message["content"],
+                "content": message.get("content") or "",
+            })
+
+        else:
+            result.append({
+                "role": role,
+                "content": message.get("content") or "",
+            })
+
+    return result
+
+
+def _openai_messages(messages):
+    result = []
+
+    for message in messages:
+        role = message["role"]
+
+        if role == "tool":
+            result.append({
+                "role": "tool",
+                "tool_call_id": message["tool_call_id"],
+                "content": message.get("content") or "",
+            })
+
+        elif role == "assistant" and message.get("tool_calls"):
+            result.append({
+                "role": "assistant",
+                "content": message.get("content") or None,
+                "tool_calls": message["tool_calls"],
             })
 
         else:
@@ -86,7 +129,9 @@ def chat(messages, tools, options):
 
         for i, call in enumerate(raw.tool_calls or []):
             name = call.function.name
-            arguments = dict(call.function.arguments)
+            arguments = _parse_arguments(
+                call.function.arguments
+            )
             call_id = f"ollama-{len(messages)}-{i}"
 
             calls.append(SimpleNamespace(
@@ -103,7 +148,8 @@ def chat(messages, tools, options):
                 "function": {
                     "name": name,
                     "arguments": json.dumps(
-                        arguments, ensure_ascii=False
+                        arguments,
+                        ensure_ascii=False,
                     ),
                 },
             })
@@ -127,11 +173,18 @@ def chat(messages, tools, options):
             _client = OpenAI(
                 base_url=LLAMA_BASE_URL,
                 api_key="local",
+                timeout=120.0,
             )
+
+        print(
+            f"[LLM] Provider=llama | Model={LLAMA_MODEL} "
+            f"| URL={LLAMA_BASE_URL}",
+            flush=True,
+        )
 
         response = _client.chat.completions.create(
             model=LLAMA_MODEL,
-            messages=messages,
+            messages=_openai_messages(messages),
             tools=tools,
             temperature=options.get("temperature", 0.7),
             top_p=options.get("top_p", 0.8),
@@ -144,7 +197,9 @@ def chat(messages, tools, options):
 
         for call in raw.tool_calls or []:
             name = call.function.name
-            arguments = json.loads(call.function.arguments or "{}")
+            arguments = _parse_arguments(
+                call.function.arguments
+            )
 
             calls.append(SimpleNamespace(
                 id=call.id,
@@ -160,7 +215,8 @@ def chat(messages, tools, options):
                 "function": {
                     "name": name,
                     "arguments": json.dumps(
-                        arguments, ensure_ascii=False
+                        arguments,
+                        ensure_ascii=False,
                     ),
                 },
             })
