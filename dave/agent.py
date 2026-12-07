@@ -1,4 +1,3 @@
-
 import datetime
 import inspect
 import json
@@ -9,6 +8,7 @@ from .llm import chat as llm_chat
 
 from . import memory
 from .config import MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, NUM_PREDICT, THINK, WORKDIR
+from .context import fit_context
 from .grounding import EVIDENCE_TOOLS, is_source_only, unverified_quotes, usable_evidence
 from .reporting import FILE_TOOLS, attempted, classify, compose, requested_files
 from .tools import SCHEMAS, Tools
@@ -26,6 +26,7 @@ COMPUTER CONTROL:
 - Never ask the user for information that the app itself can show.
 - To type into a field, click the field first.
 - Use switch_window to change windows and close_app to close a program.
+- To CLOSE a program always call close_app. Never click its buttons or menus to close it.
 
 Today's date is {today}.
 Your training data may be outdated. For current information use web_search or fetch_url.
@@ -159,6 +160,24 @@ def _clip(out: str) -> str:
     )
 
 
+CLOSE_RE = re.compile(
+    r"^(?:пожалуйста[, ]+)?(?:закрой|закрыть|close|quit)\s+(?:приложени[ея]\s+|программу\s+|окно\s+)?(.+)$", re.I)
+OPEN_RE = re.compile(
+    r"^(?:пожалуйста[, ]+)?(?:открой|запусти|запустить|open|launch|start)\s+(?:приложени[ея]\s+|программу\s+)?(.+)$", re.I)
+FORCE_RE = re.compile(r"полностью|совсем|насовсем|принудительно|убей|force", re.I)
+NOT_APP = re.compile(r"http|www\.|\.\w{2,4}\b|сайт|файл|папк|вкладк|страниц|профил|ссылк|письм|чат|сообщен", re.I)
+BUTTON_RE = re.compile(
+    r"(?:нажми|кликни|выключи|включи|переключи|press|click|turn off|turn on)\s+(?:на\s+)?(?:кнопку\s+|кнопка\s+)?[\"']?([^\"']+)[\"']?$", re.I)
+
+def _split_names(raw):
+    raw = re.sub(FORCE_RE, "", raw).strip(" .!?,;")
+    names = [n.strip(" .!?,;\"'«»") for n in re.split(r"\s*(?:,|;|\bи\b|\band\b|&|\+)\s*", raw, flags=re.I)]
+    names = [n for n in names if n]
+    if not names or len(names) > 5 or any(len(n) > 30 or len(n.split()) > 3 for n in names):
+        return None
+    return names
+
+
 class Agent:
 
     def __init__(self):
@@ -185,6 +204,65 @@ class Agent:
         reply = compose(reply, file_ops)
         memory.add(session, "assistant", reply)
         return reply
+
+    def _quick(self, text):
+        """Plain commands are done directly: a small model clicks around instead."""
+        t = text.strip()
+        if NOT_APP.search(t):
+            return None
+
+        # Разбиваем запрос на части по союзам "и", запятым и т.д.
+        parts = re.split(r"\s*(?:,\s*и\s+|,\s*|\s+и\s+)\s*", t)
+
+        results = []
+        handled_any = False
+
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+
+            # 1. Команда закрыть приложение
+            m = CLOSE_RE.match(part)
+            if m:
+                names = _split_names(m.group(1))
+                if names:
+                    force = "true" if FORCE_RE.search(part) else "false"
+                    for n in names:
+                        print(f"[quick] close_app {n!r} force={force}", flush=True)
+                        try:
+                            out = self.tools.close_app(name=n, force=force)
+                        except Exception as e:
+                            out = f"Error: {e}"
+                        print(f"[quick] -> {out}", flush=True)
+                        results.append(f"• {n}: {out}")
+                        handled_any = True
+                    continue
+
+            # 2. Команда открыть приложение
+            m = OPEN_RE.match(part)
+            if m:
+                names = _split_names(m.group(1))
+                if names and len(names) == 1:
+                    print(f"[quick] open_app {names[0]!r}", flush=True)
+                    out = self.tools.open_app(name=names[0])
+                    print(f"[quick] -> {out}", flush=True)
+                    if not out.startswith("Error"):
+                        results.append(f"• {names[0]}: {out}")
+                        handled_any = True
+                    else:
+                        return None  # Неизвестное приложение, пусть пробует модель
+                    continue
+
+            # 3. Команда нажать кнопку (только если это последняя часть и нет других действий)
+            # Для кнопок мы не можем использовать self.tools напрямую без чтения экрана,
+            # поэтому отдаем это модели, НО только если это единственное действие.
+            if len(parts) == 1 and BUTTON_RE.search(part):
+                return None  # Отдаем модели, она вызовет screen_read и click
+
+        if handled_any:
+            return "\n".join(results)
+        return None
 
     def _look_first(self, text, messages):
         """Read the screen before acting inside an application."""
@@ -254,6 +332,17 @@ class Agent:
 
         memory.add(session, "user", text)
 
+        quick = self._quick(text)
+        if quick is not None:
+            # Если в запросе были действия, которые _quick не смог обработать (например, кнопки),
+            # мы добавляем их результат в контекст и продолжаем цикл, чтобы модель доделала остальное.
+            if "кнопку" in text.lower() or "button" in text.lower():
+                messages.append({"role": "assistant", "content": "Быстрые команды выполнены:\n" + quick})
+                messages.append({"role": "user",
+                                 "content": "Теперь выполни оставшуюся часть запроса (например, работу с кнопками через screen_read и click)."})
+            else:
+                return self._finish(session, quick, [])
+
         desktop_task = bool(DESKTOP_REQ.search(text))
 
         if desktop_task:
@@ -276,7 +365,9 @@ class Agent:
         for step in range(MAX_STEPS):
             try:
                 msg, history_msg = llm_chat(
-                    messages=messages,
+                    messages=fit_context(
+                        messages, SCHEMAS, ctx=NUM_CTX, reserve=NUM_PREDICT + 100
+                    ),
                     tools=SCHEMAS,
                     options={
                         "num_ctx": NUM_CTX,
