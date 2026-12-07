@@ -3,7 +3,8 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import memory
+from . import apps, memory
+from .desktop import Desktop
 from .config import BLOCKED, HOME, WORKDIR
 
 RISKY_CLICK = re.compile(r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b", re.I)
@@ -223,6 +224,7 @@ class Tools:
     def __init__(self):
         self.confirm = lambda q: False
         self.browser = Browser()
+        self.desktop = Desktop()
 
     def open_app(self, app_name, **kw):
         """Open a desktop application on macOS or Windows."""
@@ -865,6 +867,47 @@ class Tools:
     def browser_fill(self, target, value):
         return self.browser.fill(target, value)
 
+    # ---- apps ----
+    def open_app(self, name=None, **kw):
+        name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
+        return apps.open_app(name)
+
+    def list_apps(self, filter="", **kw):
+        return apps.list_apps(filter or kw.get("query") or kw.get("name") or "")
+
+    # ---- desktop (Windows) ----
+    def screen_read(self, window="", question="", **kw):
+        return self.desktop.screen_read(window or kw.get("name") or kw.get("app") or "", question)
+
+    def list_windows(self, **kw):
+        return self.desktop.list_windows()
+
+    def switch_window(self, name=None, **kw):
+        name = name or kw.get("window") or kw.get("app") or kw.get("title")
+        if not name:
+            return "Error: switch_window needs 'name'."
+        return self.desktop.switch_window(name)
+
+    def close_app(self, name=None, force="false", **kw):
+        name = name or kw.get("app") or kw.get("window") or kw.get("app_name")
+        if not name:
+            return "Error: close_app needs 'name'."
+        return self.desktop.close_app(name, force, confirm=self.confirm)
+
+    def click(self, target=None, button="left", double="false", **kw):
+        target = target if target is not None else kw.get("item") or kw.get("text") or kw.get("number")
+        return self.desktop.click(target, button, double, confirm=self.confirm)
+
+    def type_text(self, text=None, enter="false", window="", **kw):
+        text = text if text is not None else kw.get("content") or kw.get("value")
+        return self.desktop.type_text(text, kw.get("press_enter", enter), window)
+
+    def press_keys(self, keys=None, window="", **kw):
+        return self.desktop.press_keys(keys or kw.get("key") or kw.get("hotkey") or kw.get("combo"), window)
+
+    def scroll(self, direction="down", amount="5", window="", **kw):
+        return self.desktop.scroll(direction, amount, window)
+
     # ---- memory ----
     def remember(self, fact):
         memory.remember(fact)
@@ -980,7 +1023,29 @@ SCHEMAS = [
     ),
 
     _t("append_file", "Add text to the END of an existing file, keeping what is already there (asks the user).", {"path": "Existing file path", "content": "Text to append"}),
-    _t("run_shell", "Run a shell command on the Mac (asks the user).", {"command": "Command to run"}),
+    _t("run_shell", "Run a shell command on the user's computer (asks the user).", {"command": "Command to run"}),
+    _t("open_app", "Open (launch) an application installed on the user's computer, e.g. 'notepad', 'chrome', 'telegram', 'блокнот'.",
+       {"name": "Application name as the user said it"}),
+    _t("list_apps", "List installed applications that open_app can launch. Use it when open_app did not find an app.",
+       {"filter": "Optional part of the name, e.g. 'office'"}, []),
+    _t("screen_read", "LOOK at the computer screen: brings the app window to the front and returns its title and the "
+       "numbered text/buttons visible in it. Call it before acting in any app and after every click/typing.",
+       {"window": "Optional window/app name, e.g. 'steam'. Empty = the app the user is looking at",
+        "question": "Optional question about the screen"}, []),
+    _t("list_windows", "List the open windows on the computer.", {}, []),
+    _t("switch_window", "Bring an open window to the front.", {"name": "Window title or app name"}),
+    _t("close_app", "Close a program (like pressing its X). force=true quits it completely (asks the user).",
+       {"name": "App or window name", "force": "true or false (default false)"}, ["name"]),
+    _t("click", "Click on the screen in the current app window.",
+       {"target": "Item number from screen_read (e.g. '7'), the visible text (e.g. 'Library'), or 'x,y'",
+        "button": "left (default) or right", "double": "true for double-click"}, ["target"]),
+    _t("type_text", "Type text into the focused field of the current app window (click the field first).",
+       {"text": "Text to type", "enter": "true to press Enter after typing",
+        "window": "Optional window/app name"}, ["text"]),
+    _t("press_keys", "Press keys or shortcuts in the current app window, e.g. 'ctrl+t', 'alt+f4', 'enter', 'tab tab enter'.",
+       {"keys": "Keys", "window": "Optional window/app name"}, ["keys"]),
+    _t("scroll", "Scroll the current app window.", {"direction": "up or down", "amount": "Wheel steps, default 5",
+       "window": "Optional window/app name"}, []),
     _t("web_search", "Search the web.", {"query": "Search query"}),
     _t("fetch_url", "Download a web page and read its text (works without the browser; good for official sites).", {"url": "Page URL"}),
 _t(
