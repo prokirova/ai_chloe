@@ -50,7 +50,7 @@ BROWSER TASK COMPLETION:
   explain exactly what failed.
 - Before finishing, check that every requested field is either
   supported by retrieved data or explicitly marked unavailable.
-  
+
 SOURCE-GROUNDED TASKS:
 - If the user says "use only this page", "use only retrieved information",
   "do not use your own knowledge", or equivalent:
@@ -66,7 +66,13 @@ SOURCE-GROUNDED TASKS:
 - If the retrieved page has no definition, say so, and use the "LINKS ON THIS PAGE" list from fetch_url to open the page that is likely to contain it. Never guess URLs.
 - The explanation must restate only what the quotation says. Do not add facts from your own knowledge.
 
-
+DESKTOP APPLICATIONS:
+- You can open native desktop applications using open_app.
+- When the user asks to open or launch an application, call open_app.
+- Recognize application names in Russian and English.
+- Do not claim that you cannot access desktop applications.
+- Do not give manual Spotlight instructions if open_app can perform the action.
+- If the application is unavailable, report the actual tool error.
 
 DATE RULES:
 - Today's date is already provided in the system prompt.
@@ -75,7 +81,6 @@ DATE RULES:
 
 Known facts about the user:
 {facts}"""
-
 
 # replies that sound like "done" / "please confirm" without any tool having been called
 CLAIM = re.compile(
@@ -89,7 +94,6 @@ NUDGE = (
     "The tool asks the user for confirmation by itself. Only answer in text if no action is needed."
 )
 
-
 GROUND_NUDGE = (
     "SYSTEM: source-only mode. You have not retrieved usable source text yet. Do not answer from memory. "
     "Call fetch_url (preferred) or browser_open with the exact official URL now. "
@@ -99,6 +103,11 @@ NOT_VERIFIED = (
     "Не подтверждено источником: не удалось получить текст страницы, а отвечать из памяти "
     "в этом режиме запрещено. Проверь ссылку или попробуй позже."
 )
+
+REQUIRED = {
+    t["function"]["name"]: t["function"]["parameters"]["required"]
+    for t in SCHEMAS
+}
 
 
 def _clip(out: str) -> str:
@@ -141,20 +150,26 @@ class Agent:
         save_nudges = 0
         called_tool = False
         nudges = ground_nudges = quote_fixes = empty_retries = 0
+        invalid_streak = 0
         file_ops, source_evidence, good = [], [], []
 
         for step in range(MAX_STEPS):
-            msg, history_msg = llm_chat(
-                messages=messages,
-                tools=SCHEMAS,
-                options={
-                    "num_ctx": NUM_CTX,
-                    "num_predict": max(NUM_PREDICT, 2048) if THINK else NUM_PREDICT,
-                    "temperature": 0.7,
-                    "top_p": 0.8,
-                    "top_k": 20,
-                },
-            )
+            try:
+                msg, history_msg = llm_chat(
+                    messages=messages,
+                    tools=SCHEMAS,
+                    options={
+                        "num_ctx": NUM_CTX,
+                        "num_predict": NUM_PREDICT,
+                        "temperature": 0.7,
+                        "top_p": 0.8,
+                        "top_k": 20,
+                    },
+                )
+            except Exception as e:
+                error = f"Ошибка модели: {type(e).__name__}: {e}"
+                print(f"[LLM ERROR] {error}", flush=True)
+                return self._finish(session, error, file_ops)
             tool_calls = msg.tool_calls or []
             content = (msg.content or "").strip()
             thinking = getattr(msg, "thinking", None)
@@ -171,6 +186,38 @@ class Agent:
                 for call in tool_calls:
                     name = call.function.name
                     args = dict(call.function.arguments)
+                    error = getattr(call.function, "error", None)
+
+                    if error is None and not args and REQUIRED.get(name):
+                        error = (
+                            f"Error: {name} was called with empty arguments. "
+                            f"Required: {', '.join(REQUIRED[name])}. "
+                            "Nothing was executed."
+                        )
+
+                    if error is not None:
+                        invalid_streak += 1
+                        print(f"[tool] INVALID {name}: {error}", flush=True)
+                        # every tool_call needs a tool reply with its id
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "name": name,
+                            "content": error,
+                        })
+                        if invalid_streak >= 3:
+                            return self._finish(
+                                session,
+                                "Остановлено: модель три раза подряд "
+                                "прислала некорректный вызов инструмента "
+                                "(вероятно, ответ обрезан лимитом токенов). "
+                                "Увеличь DAVE_NUM_PREDICT или попроси "
+                                "более короткий документ.",
+                                file_ops,
+                            )
+                        continue
+
+                    invalid_streak = 0
                     if on_tool:
                         on_tool(name, args)
                     fn = getattr(self.tools, name, None)
@@ -198,7 +245,7 @@ class Agent:
                         "role": "tool",
                         "tool_call_id": call.id,
                         "name": name,
-                        "content": _clip(out),
+                        "content": out,
                     })
                 continue
 
@@ -254,10 +301,10 @@ class Agent:
                         messages.append({
                             "role": "user",
                             "content": (
-                                "SYSTEM: these quotes do not appear in the retrieved text: "
-                                + "; ".join(f"'{b}'" for b in bad)
-                                + ". Rewrite the answer using only exact text from the source, "
-                                "or say 'Not verified from the source'."
+                                    "SYSTEM: these quotes do not appear in the retrieved text: "
+                                    + "; ".join(f"'{b}'" for b in bad)
+                                    + ". Rewrite the answer using only exact text from the source, "
+                                      "or say 'Not verified from the source'."
                             ),
                         })
                         continue
@@ -272,10 +319,10 @@ class Agent:
                     messages.append({
                         "role": "user",
                         "content": (
-                            "SYSTEM: the user asked you to save the result to "
-                            + ", ".join(missing)
-                            + ", but write_file has not been called for it. Call write_file now with the final text, "
-                            "then give a short answer."
+                                "SYSTEM: the user asked you to save the result to "
+                                + ", ".join(missing)
+                                + ", but write_file has not been called for it. Call write_file now with the final text, "
+                                  "then give a short answer."
                         ),
                     })
                     continue

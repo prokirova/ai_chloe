@@ -23,9 +23,9 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_ALLOWED_ID = int(os.getenv("TELEGRAM_ALLOWED_ID") or 0)
 THINK = os.getenv("DAVE_THINK", "0") == "1"  # 1 = let the model reason first (slower, better tool use)
 NUM_CTX = int(os.getenv("DAVE_CTX", "8192"))               # context window in tokens
-NUM_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "512"))   # max tokens in one model answer
+NUM_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "2048"))   # max tokens in one model answer
 MAX_TOOL_CHARS = int(os.getenv("DAVE_TOOL_CHARS", "8000"))  # a tool result longer than this is cut before the model sees it
-MAX_STEPS = 12
+MAX_STEPS = 8
 
 # Paths the agent may never read or write
 BLOCKED = [".ssh", ".aws", ".gnupg", "Library/Keychains", ".dave/browser-profile", ".env"]

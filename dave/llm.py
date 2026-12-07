@@ -1,4 +1,3 @@
-
 import json
 from types import SimpleNamespace
 
@@ -66,6 +65,49 @@ def _ollama_messages(messages):
 
     return result
 
+def _parse_arguments(value):
+    if isinstance(value, dict):
+        return value
+
+    if not value:
+        raise ValueError("Empty tool arguments")
+
+    try:
+        result = json.loads(value)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(
+            f"Invalid tool arguments: {exc}"
+        ) from exc
+
+    if not isinstance(result, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+
+    return result
+
+def _decode_call(name, raw_arguments, truncated=False):
+    """Parse tool-call arguments without raising.
+
+    Returns (arguments, error). On failure arguments is {} and error is a
+    message for the model. The tool must NOT run when error is set.
+    An empty string is treated as {} (valid for tools without parameters).
+    """
+    if isinstance(raw_arguments, str) and not raw_arguments.strip():
+        return {}, None
+
+    try:
+        return _parse_arguments(raw_arguments), None
+    except ValueError as e:
+        reason = (
+            "the output hit the token limit and was cut off"
+            if truncated else "the JSON is malformed"
+        )
+        return {}, (
+            f"Error: arguments for {name} were not valid JSON "
+            f"({reason}: {e}). Nothing was executed. Retry with a "
+            "shorter 'content': write the file in parts, using "
+            "write_file for the first part and append_file for the rest."
+        )
+
 
 def chat(messages, tools, options):
     global _client
@@ -127,6 +169,7 @@ def chat(messages, tools, options):
             _client = OpenAI(
                 base_url=LLAMA_BASE_URL,
                 api_key="local",
+                timeout=120.0,
             )
 
         response = _client.chat.completions.create(
@@ -136,21 +179,29 @@ def chat(messages, tools, options):
             temperature=options.get("temperature", 0.7),
             top_p=options.get("top_p", 0.8),
             max_tokens=options.get("num_predict", 512),
+            extra_body={
+                "top_k": options.get("top_k", 20),
+            },
         )
 
-        raw = response.choices[0].message
+        choice = response.choices[0]
+        raw = choice.message
+        truncated = getattr(choice, "finish_reason", None) == "length"
         calls = []
         history_calls = []
 
         for call in raw.tool_calls or []:
             name = call.function.name
-            arguments = json.loads(call.function.arguments or "{}")
+            arguments, error = _decode_call(
+                name, call.function.arguments, truncated
+            )
 
             calls.append(SimpleNamespace(
                 id=call.id,
                 function=SimpleNamespace(
                     name=name,
                     arguments=arguments,
+                    error=error,
                 ),
             ))
 
