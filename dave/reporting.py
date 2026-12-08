@@ -5,13 +5,16 @@ the user is told what the TOOL reported, and the model's text may not contradict
 """
 import re
 
-FILE_TOOLS = {"write_file", "append_file"}
+FILE_TOOLS = {"write_file", "append_file", "write_table", "set_formula", "fill_formula"}
 
 # Exact prefixes produced by dave.tools (a test keeps these in sync with the real tools).
 _SUCCESS = (
     ("File created: ", "created"),
     ("File overwritten: ", "overwritten"),
     ("Text appended to: ", "appended"),
+    ("Table created: ", "table"),
+    ("Formula saved.", "formula"),
+    ("Formula filled successfully.", "formula"),
 )
 
 # Words that make the model's text sound like "it worked".
@@ -22,12 +25,22 @@ SUCCESS_CLAIM = re.compile(
 )
 
 
+def _file_line(result: str) -> str:
+    """The path from a multi-line tool result that has a 'File: <path>' line."""
+    for line in result.splitlines():
+        if line.startswith("File: "):
+            return line[6:].strip()
+    return ""
+
+
 def classify(result: str):
     """Turn a tool's result string into (status, detail). Anything unrecognised counts as an error."""
     r = (result or "").strip()
     for prefix, status in _SUCCESS:
         if r.startswith(prefix):
-            return status, r[len(prefix):].strip()
+            if status == "formula":
+                return status, _file_line(r)
+            return status, r[len(prefix):].strip().splitlines()[0]
     if r.startswith("User declined"):
         return "declined", r.split("changed:", 1)[1].strip() if "changed:" in r else ""
     return "error", r[7:].strip() if r.startswith("Error:") else r
@@ -40,6 +53,10 @@ def format_line(status: str, detail: str) -> str:
         return f"✅ Файл перезаписан: {detail}"
     if status == "appended":
         return f"✅ Текст добавлен в файл: {detail}"
+    if status == "table":
+        return f"✅ Таблица записана: {detail}"
+    if status == "formula":
+        return f"✅ Формулы записаны: {detail}"
     if status == "declined":
         return "⛔ Запись отменена, файл не изменён" + (f": {detail}" if detail else "")
     return f"❌ Не удалось записать: {detail}"

@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 import dave.agent as agent_mod
+import dave.llm as llm
 import dave.tools as tools_module
 from dave import memory
 from dave.agent import Agent
@@ -94,7 +95,7 @@ def env(real_tools, tmp_path, monkeypatch):
 
 def script(monkeypatch, *replies):
     it = iter(replies)
-    monkeypatch.setattr(agent_mod.ollama, "chat", lambda **kw: next(it))
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(it)))
 
 
 def test_model_lies_after_declined_write(env):

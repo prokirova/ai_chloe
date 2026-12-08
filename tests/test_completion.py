@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 import dave.agent as agent_mod
+import dave.llm as llm
 import dave.tools as tools_module
 from dave.agent import Agent
 from dave.reporting import attempted, requested_files
@@ -57,7 +58,7 @@ def script(env, *replies):
         env.seen.append(kw)
         return next(it)
 
-    env.monkeypatch.setattr(agent_mod.ollama, "chat", fake_chat)
+    env.monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
 
 
 TASK = "Объясни, что такое event loop одним предложением. Сохрани результат в event_loop.md."

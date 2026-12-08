@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 import dave.agent as agent_mod
+import dave.llm as llm
 import dave.tools as tools_module
 from dave.agent import NUDGE, SYSTEM, Agent
 from dave.tools import SCHEMAS, Tools
@@ -37,7 +38,7 @@ def script(monkeypatch, *replies):
         seen.append(list(kwargs["messages"]))
         return next(answers)
 
-    monkeypatch.setattr(agent_mod.ollama, "chat", fake_chat)
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
     return seen
 
 

@@ -386,11 +386,80 @@ class Tools:
         )
 
 
+    def write_cell(self, path, cell, value, sheet=None, **kw):
+        """Write a value into one XLSX cell after confirmation."""
+        from openpyxl import load_workbook
+        from openpyxl.utils.cell import coordinate_from_string
+        from openpyxl.utils.exceptions import CellCoordinatesException
+
+        p = _safe_path(path)
+
+        if p.suffix.lower() != ".xlsx":
+            return "Error: write_cell supports only XLSX files."
+
+        if not p.is_file():
+            return f"Error: workbook does not exist: {p}"
+
+        try:
+            coordinate_from_string(cell)
+        except (TypeError, ValueError, CellCoordinatesException):
+            return f"Error: invalid cell address: {cell}"
+
+        if not isinstance(value, (str, int, float, bool, type(None))):
+            return "Error: value must be text, number, boolean or null."
+
+        wb = None
+        try:
+            wb = load_workbook(p)
+            if sheet:
+                if sheet not in wb.sheetnames:
+                    return f"Error: sheet not found: {sheet}"
+                ws = wb[sheet]
+            else:
+                ws = wb.active
+
+            question = (
+                f"WRITE CELL in {p}\n"
+                f"Sheet: {ws.title}\n"
+                f"Cell: {cell}\n"
+                f"Value: {value!r}"
+            )
+
+            if not self.confirm(question):
+                return "User declined. Workbook was not changed."
+
+            ws[cell] = value
+
+            if isinstance(value, str) and value.startswith("="):
+                wb.calculation.fullCalcOnLoad = True
+                wb.calculation.forceFullCalc = True
+                wb.calculation.calcMode = "auto"
+
+            sheet_name = ws.title
+            wb.save(p)
+
+            return (
+                f"Cell updated successfully.\n"
+                f"File: {p}\n"
+                f"Sheet: {sheet_name}\n"
+                f"Cell: {cell}\n"
+                f"Value: {value!r}"
+            )
+
+        except Exception as e:
+            return f"Error writing cell: {e}"
+
+        finally:
+            if wb is not None:
+                wb.close()
+
+
     def set_formula(self, path, cell, formula, sheet=None, **kw):
         """Write an Excel formula into one cell after confirmation."""
         import json
         from openpyxl import load_workbook
         from openpyxl.utils.cell import coordinate_from_string
+        from openpyxl.utils.exceptions import CellCoordinatesException
 
         p = _safe_path(path)
 
@@ -404,7 +473,7 @@ class Tools:
             return "Error: formula is too long."
         try:
             coordinate_from_string(cell)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, CellCoordinatesException):
             return f"Error: invalid cell address: {cell}"
 
         try:
@@ -447,6 +516,7 @@ class Tools:
         """Copy a formula across a range, adjusting relative cell references."""
         from openpyxl import load_workbook
         from openpyxl.formula.translate import Translator
+        from openpyxl.utils.exceptions import CellCoordinatesException
         from openpyxl.utils.cell import (
             coordinate_from_string,
             range_boundaries,
@@ -462,7 +532,7 @@ class Tools:
         try:
             coordinate_from_string(source_cell)
             min_col, min_row, max_col, max_row = range_boundaries(target_range)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, CellCoordinatesException):
             return "Error: invalid source cell or target range."
 
         if not all((min_col, min_row, max_col, max_row)):
@@ -541,6 +611,7 @@ class Tools:
         import json
         from openpyxl import load_workbook
         from openpyxl.utils.cell import range_boundaries
+        from openpyxl.utils.exceptions import CellCoordinatesException
 
         p = _safe_path(path)
 
@@ -553,7 +624,7 @@ class Tools:
             min_col, min_row, max_col, max_row = range_boundaries(
                 cell_range
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, CellCoordinatesException):
             return "Error: invalid cell range."
 
         if not all((min_col, min_row, max_col, max_row)):
@@ -890,6 +961,23 @@ SCHEMAS = [
     ),
 
     _t("write_file", "Create a NEW file, or replace the ENTIRE contents of an existing one (asks the user).", {"path": "File path", "content": "Full file content"}),
+
+    _t(
+        "write_cell",
+        "Write a text value or number into one cell of an existing XLSX workbook. "
+        "Preserves other cells and requires user confirmation. "
+        "For formulas, prefer set_formula.",
+        {
+            "path": "Path to existing XLSX workbook",
+            "cell": "Target cell, e.g. A1",
+            "value": {
+                "type": ["string", "number", "integer", "boolean", "null"],
+                "description": "Value to write into the cell"
+            },
+            "sheet": "Optional worksheet name"
+        },
+        ["path", "cell", "value"],
+    ),
 
     _t(
         "set_formula",

@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 import dave.agent as agent_mod
+import dave.llm as llm
 import dave.tools as tools_module
 from dave import config
 from dave.agent import Agent, GROUND_NUDGE, NOT_VERIFIED
@@ -101,7 +102,7 @@ def script(env, *replies):
         env.options = kwargs["options"]
         return next(it)
 
-    env.monkeypatch.setattr(agent_mod.ollama, "chat", fake_chat)
+    env.monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
 
 
 ASK = "Что такое asyncio? Только официальную документацию, не отвечай из памяти."
@@ -224,7 +225,7 @@ def test_markdown_url_from_the_model_is_fetched_for_real(tmp_path, monkeypatch):
             reply("", [call("fetch_url", url=f"[{url}]({url})")]),
             reply('Определение: «asyncio is a library to write concurrent code using the async/await syntax».'),
         ])
-        monkeypatch.setattr(agent_mod.ollama, "chat", lambda **kw: next(it))
+        monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(it)))
 
         answer = agent.run(ASK, tmp_path.name)
     finally:
