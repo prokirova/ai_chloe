@@ -7,7 +7,7 @@ import re
 from .llm import chat as llm_chat
 
 from . import memory
-from .config import MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, NUM_PREDICT, THINK, WORKDIR
+from .config import BASE_PREDICT, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, WORKDIR
 from .context import fit_context
 from .grounding import EVIDENCE_TOOLS, is_source_only, unverified_quotes, usable_evidence
 from .reporting import FILE_TOOLS, attempted, classify, compose, requested_files
@@ -361,17 +361,19 @@ class Agent:
         file_ops = []
         source_evidence = []
         good = []
-
+        # Токены рассуждения тратятся из того же бюджета ответа: думающей модели
+        # нужно больше места, и столько же надо резервировать при подгонке контекста.
+        answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
         for step in range(MAX_STEPS):
             try:
                 msg, history_msg = llm_chat(
                     messages=fit_context(
-                        messages, SCHEMAS, ctx=NUM_CTX, reserve=NUM_PREDICT + 100
+                        messages, SCHEMAS, ctx=NUM_CTX, reserve=answer_budget + 100
                     ),
                     tools=SCHEMAS,
                     options={
                         "num_ctx": NUM_CTX,
-                        "num_predict": NUM_PREDICT,
+                        "num_predict": answer_budget,
                         "temperature": 0.7,
                         "top_p": 0.8,
                         "top_k": 20,

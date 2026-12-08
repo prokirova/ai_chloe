@@ -1,5 +1,6 @@
 import os
 import pathlib
+
 from dotenv import load_dotenv
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -10,11 +11,9 @@ HOME.mkdir(parents=True, exist_ok=True)
 
 LLM_PROVIDER = os.getenv("DAVE_PROVIDER", "ollama").lower()
 LLAMA_BASE_URL = os.getenv(
-    "DAVE_LLAMA_URL",
-    "http://127.0.0.1:8080/v1"
+    "DAVE_LLAMA_URL", "http://127.0.0.1:8080/v1"
 )
 LLAMA_MODEL = os.getenv("DAVE_LLAMA_MODEL", "OCC-4B")
-
 MODEL = os.getenv("DAVE_MODEL", "qwen3:8b")
 WORKDIR = pathlib.Path(os.getenv("DAVE_WORKDIR", "~/DaveWorkspace")).expanduser()
 WORKDIR.mkdir(parents=True, exist_ok=True)
@@ -22,8 +21,9 @@ WHISPER_MODEL = os.getenv("DAVE_WHISPER", "small")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_ALLOWED_ID = int(os.getenv("TELEGRAM_ALLOWED_ID") or 0)
 THINK = os.getenv("DAVE_THINK", "0") == "1"  # 1 = let the model reason first (slower, better tool use)
-NUM_CTX = int(os.getenv("DAVE_CTX", "8192"))               # context window in tokens
-NUM_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "2048"))   # max tokens in one model answer
+NUM_CTX = int(os.getenv("DAVE_CTX", "8192"))  # context window in tokens
+BASE_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "2048"))  # max tokens in one answer without thinking
+NUM_PREDICT = BASE_PREDICT * 2 if THINK else BASE_PREDICT  # effective default answer budget
 MAX_TOOL_CHARS = int(os.getenv("DAVE_TOOL_CHARS", "8000"))  # a tool result longer than this is cut before the model sees it
 MAX_STEPS = 8
 
