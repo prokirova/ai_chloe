@@ -42,6 +42,16 @@ To replace a file, use write_file.
 To append text, use append_file.
 If a tool fails, report the error plainly.
 
+COLLECTING DATA (be efficient: every step costs time):
+- If web_search results already contain the value you need together with its date, use it; do not open more pages.
+- To read a page from the search results, call fetch_url with that EXACT URL. Never guess or edit URLs.
+- Use the browser only if fetch_url failed, returned no useful text, or the page needs clicking. Never open in the browser a page that fetch_url already returned.
+- Do not repeat a search or a fetch that you have already done; use its result.
+- Prefer a page that holds the data itself (an official data page, or an XML/JSON/CSV endpoint found in search results) over a site's home page.
+- Prefer official sources; if the value comes from a news site, say so.
+- When the data is collected, immediately write it to the requested file (write_table for a new CSV/XLSX). Put numbers in rows as numbers.
+- Final answer: 1-3 short sentences with the key values, their date and their source. Say plainly if something could not be found.
+
 EXCEL / SPREADSHEET RULES:
 - For an existing .xlsx workbook, use read_table or read_formulas to inspect it when needed.
 - To write an ordinary text value, number or boolean into ONE existing Excel cell, use write_cell.
@@ -154,6 +164,16 @@ NOT_VERIFIED = (
     "а отвечать из памяти в этом режиме запрещено. "
     "Проверь ссылку или попробуй позже."
 )
+
+FINAL_STEP = (
+    "SYSTEM: this is the last step and tools are no longer available. Write the final answer now from what you "
+    "already have: 1-3 short sentences with the key values, their date and their source. If something could not "
+    "be found or done, say so plainly. Do not ask to continue."
+)
+
+# read-only tools: calling them again with the same arguments only wastes a step
+REPEATABLE_READS = {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements",
+                    "read_file", "read_table", "list_dir", "read_formulas"}
 
 REQUIRED = {
     t["function"]["name"]: t["function"]["parameters"]["required"]
@@ -374,13 +394,20 @@ class Agent:
         # Токены рассуждения тратятся из того же бюджета ответа: думающей модели
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
         answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
+        seen_calls = {}
         for step in range(MAX_STEPS):
+            # The last step is kept for the answer: without it a task that is already done ends with
+            # "step limit reached" and no summary.
+            final_step = step == MAX_STEPS - 1 and MAX_STEPS > 2 and called_tool
+            if final_step:
+                messages.append({"role": "user", "content": FINAL_STEP})
+            step_tools = None if final_step else SCHEMAS
             try:
                 msg, history_msg = llm_chat(
                     messages=fit_context(
-                        messages, SCHEMAS, ctx=NUM_CTX, reserve=answer_budget + 100
+                        messages, step_tools, ctx=NUM_CTX, reserve=answer_budget + 100
                     ),
-                    tools=SCHEMAS,
+                    tools=step_tools,
                     options={
                         "num_ctx": NUM_CTX,
                         "num_predict": answer_budget,
@@ -468,8 +495,12 @@ class Agent:
                         flush=True,
                     )
 
+                    call_key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
                     try:
-                        if not fn or name.startswith("_"):
+                        if name in REPEATABLE_READS and call_key in seen_calls:
+                            out = (f"Skipped: you already called {name} with exactly these arguments, "
+                                   "and its result is above. Use it, or change the query/URL.")
+                        elif not fn or name.startswith("_"):
                             out = f"Unknown tool: {name}"
                         else:
                             out = fn(**args)
@@ -487,6 +518,8 @@ class Agent:
                         out = f"Error: {type(e).__name__}: {e}"
 
                     out = str(out)
+                    if name in REPEATABLE_READS and not out.startswith(("Skipped:", "Error")):
+                        seen_calls[call_key] = True
 
                     print(
                         f"[tool] -> {out[:3000 if name == 'screen_read' else 500]}",

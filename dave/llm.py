@@ -159,7 +159,7 @@ def chat(messages, tools, options):
         response = ollama.chat(
             model=MODEL,
             messages=_ollama_messages(messages),
-            tools=tools,
+            tools=tools or None,
             think=THINK,
             options=options,
             keep_alive="30m",
@@ -224,10 +224,9 @@ def chat(messages, tools, options):
             flush=True,
         )
 
-        response = _client.chat.completions.create(
+        request = dict(
             model=LLAMA_MODEL,
             messages=_openai_messages(messages),
-            tools=tools,
             temperature=options.get("temperature", 0.7),
             top_p=options.get("top_p", 0.8),
             max_tokens=options.get("num_predict", 512),
@@ -235,6 +234,9 @@ def chat(messages, tools, options):
                 "top_k": options.get("top_k", 20),
             },
         )
+        if tools:  # the final "answer now" step is sent without tools
+            request["tools"] = tools
+        response = _client.chat.completions.create(**request)
 
         choice = response.choices[0]
         raw = choice.message

@@ -1,0 +1,137 @@
+"""Fewer wasted steps, same answer quality: page cleaning, numbers in XLSX, duplicate calls, a reserved last step.
+
+Pages and values below are made-up samples; nothing touches the network.
+"""
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+import dave.agent as agent_mod
+import dave.llm as llm
+import dave.tools as tools_module
+from dave.agent import FINAL_STEP, Agent
+from dave.tools import Tools
+
+
+def call(name, **args):
+    return NS(function=NS(name=name, arguments=args))
+
+
+def reply(content="", calls=None):
+    return NS(message=NS(content=content, tool_calls=calls))
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(tools_module, "WORKDIR", workspace)
+    agent = Agent()
+    agent.tools.confirm = lambda q: True
+    return NS(agent=agent, tools=agent.tools, workspace=workspace, session=tmp_path.name)
+
+
+def serve(monkeypatch, body):
+    asked = []
+
+    def fake_get(url, timeout=15, limit=1_500_000):
+        asked.append(url)
+        return url, "utf-8", body
+
+    monkeypatch.setattr(tools_module, "_http_get", fake_get)
+    return asked
+
+
+# a data page: a long menu made of <div>s comes BEFORE the table, like on many official sites
+LETTERS = "абвгдежзик"
+MENU = "".join(f"<div><a href='/p{a}{b}{c}'>Пункт {a}{b}{c}</a></div>" for a in LETTERS for b in LETTERS for c in LETTERS)
+PAGE = f"""<html><head><title>Курсы</title></head><body>
+<div class="menu">{MENU}</div>
+<h1>Официальные курсы валют</h1>
+<table><tr><th>Код</th><th>Валюта</th><th>Курс</th></tr>
+<tr><td>USD</td><td>Доллар США</td><td>83,79</td></tr>
+<tr><td>EUR</td><td>Евро</td><td>91,04</td></tr></table>
+<p>Курсы установлены Банком России на 09.12.2026 и действуют до следующего рабочего дня.</p>
+</body></html>"""
+
+
+def test_data_table_survives_a_long_menu(env, monkeypatch):
+    serve(monkeypatch, PAGE.encode())
+    out = env.tools.fetch_url("https://example.org/rates")
+    assert "USD | Доллар США | 83,79" in out and "EUR | Евро | 91,04" in out
+    assert "## Официальные курсы валют" in out
+    body = out.split("LINKS ON THIS PAGE")[0]
+    assert "Пункт" not in body and len(body) < 1500          # the 10 000-character menu is gone, the data stays
+
+
+def test_short_page_keeps_all_its_text(env, monkeypatch):
+    serve(monkeypatch, "<html><body><h1>Заголовок</h1><p>Да</p><p>Привет</p></body></html>".encode())
+    out = env.tools.fetch_url("https://example.org/")
+    assert "Да" in out and "Привет" in out
+
+
+def test_xml_and_json_are_returned_as_text(env, monkeypatch):
+    serve(monkeypatch, b'<?xml version="1.0"?><R><V><Code>USD</Code><Value>83,79</Value></V></R>')
+    assert "USD" in env.tools.fetch_url("https://example.org/d.xml") and "83,79" in env.tools.fetch_url("https://example.org/d.xml")
+
+
+def test_numbers_written_as_text_become_numbers_in_xlsx(env):
+    result = env.tools.write_table("r.xlsx", ["Дата", "Код", "Курс", "Объём", "Индекс"],
+                                   [["09.12.2026", "USD", "83.79", "1 234,5", "007"]])
+    assert result.startswith("Table created")
+    from openpyxl import load_workbook
+    row = list(load_workbook(env.workspace / "r.xlsx").active.values)[1]
+    assert row == ("09.12.2026", "USD", 83.79, 1234.5, "007")
+
+
+def test_identical_read_calls_run_only_once(env, monkeypatch):
+    asked = serve(monkeypatch, b"<html><body>83,79 rubles per dollar today</body></html>")
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/a")]),
+        reply("", [call("fetch_url", url="https://example.org/a")]),
+        reply("Готово."),
+    ])
+    seen = []
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: (seen.append(kw["messages"]), next(steps))[1]))
+    env.agent.run("прочитай страницу", env.session, confirm=lambda q: True)
+    assert asked == ["https://example.org/a"]
+    assert any("Skipped: you already called fetch_url" in str(m) for m in seen[-1])
+
+
+def test_last_step_is_kept_for_the_answer(env, monkeypatch):
+    serve(monkeypatch, b"<html><body>83,79 rubles</body></html>")
+    monkeypatch.setattr(agent_mod, "MAX_STEPS", 3)
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/1")]),
+        reply("", [call("fetch_url", url="https://example.org/2")]),
+        reply("Доллар: 83,79 руб. (источник: example.org)."),
+    ])
+    tools_seen = []
+
+    def fake_chat(**kw):
+        tools_seen.append((kw.get("tools"), kw["messages"]))
+        return next(steps)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    answer = env.agent.run("найди курс доллара", env.session, confirm=lambda q: True)
+
+    assert "83,79" in answer and "лимит" not in answer
+    assert tools_seen[0][0] and tools_seen[1][0]            # tools offered while working
+    assert tools_seen[2][0] is None                          # none on the last step
+    assert FINAL_STEP in str(tools_seen[2][1])
+
+
+def test_final_step_not_used_before_any_tool_call(env, monkeypatch):
+    monkeypatch.setattr(agent_mod, "MAX_STEPS", 3)
+    seen = []
+
+    def fake_chat(**kw):
+        seen.append(kw.get("tools"))
+        return reply("Привет!")
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    assert env.agent.run("привет", env.session) == "Привет!"
+    assert seen[0]  # a plain chat still gets its tools on the first step

@@ -10,6 +10,89 @@ from .config import BLOCKED, HOME, WORKDIR
 RISKY_CLICK = re.compile(r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b", re.I)
 
 
+def _ssl_context():
+    """TLS context that trusts what the OS (and the browser) trusts.
+
+    Plain Python often fails on sites like cbr.ru with CERTIFICATE_VERIFY_FAILED ('unable to get local issuer
+    certificate'): the server omits an intermediate certificate, browsers fetch it, Python does not.
+    The `truststore` package uses the operating system's verifier (pip install truststore).
+    Verification is never switched off."""
+    import ssl
+    try:
+        import truststore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _decode(body: bytes, header_charset=None) -> str:
+    """Text of a downloaded page: HTTP header charset, else the XML declaration / <meta charset>, else UTF-8."""
+    charset = header_charset
+    if not charset:
+        m = re.search(rb"""(?:<\?xml[^>]*encoding|<meta[^>]*charset)\s*=?\s*["']?([\w-]+)""", body[:2000], re.I)
+        charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+    try:
+        return body.decode(charset, "replace")
+    except LookupError:
+        return body.decode("utf-8", "replace")
+
+
+def _http_get(url: str, timeout: int = 15, limit: int = 1_500_000):
+    """Download a URL. Returns (final_url, content_type_charset, raw_bytes)."""
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) DaveLocal"})
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as r:
+        return r.geturl(), r.headers.get_content_charset(), r.read(limit)
+
+
+_BLOCK_END = r"</(?:p|div|li|ul|ol|section|table|h\d|blockquote|pre|dd|dt|caption|article|main)\s*>"
+
+
+def _page_text(raw_html: str, limit: int = 6500) -> str:
+    """Readable text of a web page: the content, with tables kept as 'a | b | c' rows and menus/footers dropped.
+
+    Plain tag stripping puts a site's whole navigation first, and the 6500-character limit then cuts off the data.
+    """
+    import html as _html
+    h = re.sub(r"(?is)<(script|style|noscript|svg|iframe|template)\b.*?</\1>|<!--.*?-->", " ", raw_html)
+    if "<html" not in h[:3000].lower() and "<body" not in h[:3000].lower():
+        return re.sub(r"\s+", " ", _html.unescape(re.sub(r"(?s)<[^>]+>", " ", h))).strip()  # XML and other non-pages
+    m = re.search(r"(?is)<(main|article)\b[^>]*>(.*)</\1>", h)
+    if m and len(re.sub(r"<[^>]+>", "", m.group(2))) > 500:
+        h = re.sub(r"(?is)<(nav|aside|form)\b.*?</\1>", " ", m.group(2))
+    else:
+        h = re.sub(r"(?is)<(nav|header|footer|aside|form)\b.*?</\1>", " ", h)
+    h = re.sub(r"(?is)<h([1-6])\b[^>]*>(.*?)</h\1>",
+               lambda x: "\n## " + re.sub(r"<[^>]+>", " ", x.group(2)) + "\n", h)
+    h = re.sub(r"(?is)</t[dh]\s*>", " | ", h)
+    h = re.sub(r"(?is)</tr\s*>", "\n", h)
+    h = re.sub(rf"(?is)<br\s*/?>|{_BLOCK_END}", "\n", h)
+    text = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", h))
+    lines, seen = [], set()
+    for line in text.split("\n"):
+        line = re.sub(r"[ \t\u00a0]+", " ", line).strip()
+        line = re.sub(r"(?:\|\s*)+$", "", re.sub(r"(\|\s*){2,}", "| ", line)).strip()
+        if line and line not in seen:  # repeated lines are noise
+            seen.add(line)
+            lines.append(line)
+    if len("\n".join(lines)) > limit:  # does not fit: drop menu-like lines (short, no digits, not a heading/table row)
+        lines = [ln for ln in lines if ln.startswith("## ") or "|" in ln or re.search(r"\d", ln) or len(ln) >= 25]
+    return "\n".join(lines)
+
+
+_NUMBER = re.compile(r"^[-+]?(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,]\d+)?$")
+
+
+def _cell(value):
+    """Numbers that a small model wrote as text ('83.79', '1 234,5') become real numbers in XLSX."""
+    if isinstance(value, str):
+        v = value.strip()
+        if _NUMBER.match(v) and not (len(v) > 1 and v[0] == "0" and v[1].isdigit()):  # keep '007', phone-like codes
+            num = float(re.sub(r"[ \u00a0]", "", v).replace(",", "."))
+            return int(num) if num.is_integer() and not re.search(r"[.,]", v) else num
+    return value
+
+
 def normalize_url(raw: str) -> str:
     """Clean up URLs as models and chats write them: markdown links, <angle brackets>, quotes, trailing dots."""
     u = (raw or "").strip().strip("`'\"")
@@ -374,7 +457,7 @@ class Tools:
             worksheet.append(columns)
 
             for row in rows:
-                worksheet.append(list(row))
+                worksheet.append([_cell(v) for v in row])
 
             workbook.save(p)
             workbook.close()
@@ -808,20 +891,15 @@ class Tools:
     def fetch_url(self, url=None, **kw):
         """Download a web page and return its plain text plus its links (no browser needed)."""
         import html as _html
-        import urllib.request
         from urllib.parse import urljoin
         url = url or kw.get("link") or kw.get("page")
         if not url:
             return "Error: fetch_url needs 'url'."
         url = normalize_url(url)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) DaveLocal"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            charset = r.headers.get_content_charset() or "utf-8"
-            final_url = r.geturl()
-            raw = r.read(1_500_000).decode(charset, "replace")
+        final_url, charset, body = _http_get(url)
+        raw = _decode(body, charset)
         raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
-        text = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
-        text = re.sub(r"\s+", " ", text).strip()[:6500]
+        text = _page_text(raw)[:6500]
         return text + _links_section(raw, final_url)
 
     def browser_open(self, url):
