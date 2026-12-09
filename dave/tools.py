@@ -48,6 +48,12 @@ def _http_get(url: str, timeout: int = 15, limit: int = 1_500_000):
 _BLOCK_END = r"</(?:p|div|li|ul|ol|section|table|h\d|blockquote|pre|dd|dt|caption|article|main)\s*>"
 
 
+def _table_row(match):
+    cells = re.findall(r"(?is)<t[dh]\b[^>]*>(.*?)</t[dh]\s*>", match.group(1))
+    values = [" ".join(re.sub(r"(?s)<[^>]+>", " ", cell).split()) for cell in cells]
+    return "\n" + " | ".join(values) + "\n"
+
+
 def _page_text(raw_html: str, limit: int = 6500) -> str:
     """Readable text of a web page: the content, with tables kept as 'a | b | c' rows and menus/footers dropped.
 
@@ -64,6 +70,7 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
         h = re.sub(r"(?is)<(nav|header|footer|aside|form)\b.*?</\1>", " ", h)
     h = re.sub(r"(?is)<h([1-6])\b[^>]*>(.*?)</h\1>",
                lambda x: "\n## " + re.sub(r"<[^>]+>", " ", x.group(2)) + "\n", h)
+    h = re.sub(r"(?is)<tr\b[^>]*>(.*?)</tr\s*>", _table_row, h)
     h = re.sub(r"(?is)</t[dh]\s*>", " | ", h)
     h = re.sub(r"(?is)</tr\s*>", "\n", h)
     h = re.sub(rf"(?is)<br\s*/?>|{_BLOCK_END}", "\n", h)
@@ -182,11 +189,13 @@ class Browser:
 
         url = normalize_url(url)
 
-        self.page.goto(
+        response = self.page.goto(
             url,
             wait_until="domcontentloaded",
             timeout=30000
         )
+        if response is not None and response.status >= 400:
+            return f"Error: browser received HTTP {response.status} for {self.page.url}"
 
         try:
             self.page.wait_for_load_state(
@@ -199,9 +208,11 @@ class Browser:
         title = self.page.title()
 
         try:
-            content = self.page.locator("body").inner_text(
-                timeout=5000
-            )[:6000]
+            main = self.page.locator("main, [role=main]").first
+            content = main.inner_text(timeout=5000).strip() if main.count() else ""
+            if len(content) < 500:
+                content = self.page.locator("body").inner_text(timeout=5000)
+            content = content[:6000]
         except Exception as e:
             content = f"Could not read page content: {e}"
 
@@ -891,12 +902,21 @@ class Tools:
     def fetch_url(self, url=None, **kw):
         """Download a web page and return its plain text plus its links (no browser needed)."""
         import html as _html
+        from urllib.error import HTTPError
         from urllib.parse import urljoin
         url = url or kw.get("link") or kw.get("page")
         if not url:
             return "Error: fetch_url needs 'url'."
         url = normalize_url(url)
-        final_url, charset, body = _http_get(url)
+        try:
+            final_url, charset, body = _http_get(url)
+        except HTTPError as exc:
+            if exc.code != 403:
+                raise
+            return (
+                f"Error: HTTP 403 Forbidden for {url}. "
+                "If browser access is allowed for this task, use browser_open with the same URL."
+            )
         raw = _decode(body, charset)
         raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
         text = _page_text(raw)[:6500]
@@ -1124,15 +1144,15 @@ SCHEMAS = [
     _t("fetch_url", "Download a web page and read its text (works without the browser; good for official sites).", {"url": "Page URL"}),
 _t(
     "browser_open",
-    "Open a website and return its visible page content. "
-    "Opening a page is not enough if the user requested information extraction.",
+    "Open a website and return its visible page text, including table data. "
+    "Use that text directly if it contains the requested information.",
     {"url": "URL"},
 ),
 
 _t(
     "browser_text",
     "Read visible text from the current page. "
-    "Use this to extract information after opening a website or navigating.",
+    "Use when the previous browser result did not include the needed text.",
     {},
     []
 ),

@@ -11,7 +11,7 @@ from .config import BASE_PREDICT, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, WOR
 from .context import fit_context
 from .grounding import EVIDENCE_TOOLS, is_source_only, unverified_quotes, usable_evidence
 from .reporting import FILE_TOOLS, attempted, classify, compose, requested_files
-from .tools import SCHEMAS, Tools
+from .tools import SCHEMAS, Tools, normalize_url
 
 
 SYSTEM = """You are D.A.V.E., a personal assistant running locally on the user's computer ({os_name}).
@@ -45,7 +45,8 @@ If a tool fails, report the error plainly.
 COLLECTING DATA (be efficient: every step costs time):
 - If web_search results already contain the value you need together with its date, use it; do not open more pages.
 - To read a page from the search results, call fetch_url with that EXACT URL. Never guess or edit URLs.
-- Use the browser only if fetch_url failed, returned no useful text, or the page needs clicking. Never open in the browser a page that fetch_url already returned.
+- If fetch_url reports a browser fallback, use the returned text directly. Open a page in the browser yourself only if the returned text is insufficient or the task needs navigation.
+- Both fetch_url and browser_open return page text. If it contains everything requested, answer immediately or save it to the requested file. Only read further if something is missing, and only click if navigation is necessary.
 - Do not repeat a search or a fetch that you have already done; use its result.
 - Prefer a page that holds the data itself (an official data page, or an XML/JSON/CSV endpoint found in search results) over a site's home page.
 - Prefer official sources; if the value comes from a news site, say so.
@@ -137,6 +138,13 @@ DESKTOP_REQ = re.compile(
 
 SCREEN_WORDS = re.compile(
     r"экран|окн[оеау]|приложени|программ|screen|window",
+    re.I,
+)
+OPEN_WEB_URL = re.compile(r"\b(?:открой|open)\s+[<(\[]*https?://", re.I)
+NO_BROWSER = re.compile(
+    r"без браузера|не (?:открывай|используй) браузер|только fetch_url|"
+    r"without (?:a |the )?browser|(?:do not|don't) use (?:a |the )?browser|"
+    r"(?:only use fetch_url|use only fetch_url)",
     re.I,
 )
 
@@ -375,7 +383,7 @@ class Agent:
 
         desktop_task = bool(DESKTOP_REQ.search(text))
 
-        if desktop_task:
+        if desktop_task and not OPEN_WEB_URL.search(text):
             self._look_first(text, messages)
 
         wanted_files = requested_files(text)
@@ -395,6 +403,8 @@ class Agent:
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
         answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
         seen_calls = {}
+        browser_attempts = set()
+        allow_browser_fallback = not NO_BROWSER.search(text)
         for step in range(MAX_STEPS):
             # The last step is kept for the answer: without it a task that is already done ends with
             # "step limit reached" and no summary.
@@ -518,6 +528,37 @@ class Agent:
                         out = f"Error: {type(e).__name__}: {e}"
 
                     out = str(out)
+                    if name in ("fetch_url", "browser_open"):
+                        url = args.get("url")
+                        if name == "fetch_url":
+                            url = url or args.get("link") or args.get("page")
+                        if isinstance(url, str):
+                            url = normalize_url(url)
+                            if name == "browser_open":
+                                browser_attempts.add(url)
+                            elif (
+                                allow_browser_fallback and url and url not in browser_attempts
+                                and (out.startswith("Error:") or not out.split("LINKS ON THIS PAGE", 1)[0].strip())
+                            ):
+                                browser_attempts.add(url)
+                                if on_tool:
+                                    on_tool("browser_open", {"url": url})
+                                print(f"[tool] browser_open fallback: {url}", flush=True)
+                                try:
+                                    browser_result = self.tools.browser_open(url)
+                                except Exception as exc:
+                                    browser_result = f"Error: {type(exc).__name__}: {exc}"
+
+                                _, _, page_text = browser_result.partition("PAGE CONTENT:\n")
+                                if page_text.strip() and not page_text.startswith("Could not read page content:"):
+                                    out = "Browser fallback for the same URL:\n" + browser_result
+                                    browser_key = ("browser_open", json.dumps(
+                                        {"url": url}, sort_keys=True, ensure_ascii=False,
+                                    ))
+                                    seen_calls[browser_key] = True
+                                else:
+                                    failed_fetch = out if out.startswith("Error:") else "Error: page text unavailable."
+                                    out = f"{failed_fetch}\nBrowser fallback did not retrieve page text: {browser_result}"
                     if name in REPEATABLE_READS and not out.startswith(("Skipped:", "Error")):
                         seen_calls[call_key] = True
 

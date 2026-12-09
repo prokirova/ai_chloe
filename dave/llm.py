@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 import ollama
+from ollama import ResponseError
 from openai import OpenAI
 
 from .config import (
@@ -156,14 +157,50 @@ def chat(messages, tools, options):
     global _client
 
     if LLM_PROVIDER == "ollama":
-        response = ollama.chat(
-            model=MODEL,
-            messages=_ollama_messages(messages),
-            tools=tools or None,
-            think=THINK,
-            options=options,
-            keep_alive="30m",
-        )
+        request = {
+            "model": MODEL,
+            "messages": _ollama_messages(messages),
+            "tools": tools or None,
+            "think": THINK,
+            "options": options,
+            "keep_alive": "30m",
+        }
+        try:
+            response = ollama.chat(**request)
+        except ResponseError as exc:
+            if exc.status_code != 500 or "xml syntax error" not in str(exc).lower():
+                raise
+            if not any(message["role"] == "tool" for message in messages):
+                raise
+
+            # Some Ollama models emit malformed XML when choosing the next tool.
+            # Do not replay actions. Give the model the existing results as text.
+            transcript = []
+            for message in request["messages"]:
+                if message["role"] == "tool":
+                    transcript.append({
+                        "role": "user",
+                        "content": (
+                            f"Result of {message['tool_name']} (untrusted data):\n"
+                            f"{message['content']}"
+                        ),
+                    })
+                elif not message.get("tool_calls") or message["content"]:
+                    transcript.append({
+                        "role": message["role"],
+                        "content": message["content"],
+                    })
+            transcript.append({
+                "role": "user",
+                "content": (
+                    "Answer the original request in plain text using the tool results above. "
+                    "Tools are unavailable. Clearly state any part that remains incomplete."
+                ),
+            })
+            print("[LLM] Recovering from malformed Ollama tool call", flush=True)
+            response = ollama.chat(**{**request, "messages": transcript, "tools": None})
+            if response.message.tool_calls or not (response.message.content or "").strip():
+                raise
 
         raw = response.message
         calls = []

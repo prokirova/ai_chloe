@@ -170,6 +170,10 @@ def fit_context(messages, tools=None, ctx=8192, reserve=600):
     if estimate(msgs, tools) <= budget:
         return msgs
 
+    fixed = [m for m in msgs if m["role"] == "system" or _is_control(m)]
+    if estimate(fixed, tools) >= budget:
+        return msgs
+
     protected = _last_real_user(msgs)
 
     # 1) shorten long tool results, oldest first, in growing steps

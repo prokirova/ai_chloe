@@ -91,3 +91,12 @@ def test_search_fetch_table_flow(env, monkeypatch):
     from openpyxl import load_workbook
     assert "Таблица готова." in answer
     assert list(load_workbook(env.workspace / "rates.xlsx").active.values)[1:] == [("USD", 78.12), ("EUR", 91.05)]
+def test_nested_table_cells_keep_their_rows():
+    from dave.tools import _page_text
+
+    assert _page_text(
+        "<html><body><table>"
+        "<tr><td><div>A</div></td><td><p>1</p></td><td><div>82,7961</div></td></tr>"
+        "<tr><td><div>B</div></td><td><p>1</p></td><td><div>89,8007</div></td></tr>"
+        "</table></body></html>"
+    ).splitlines() == ["A | 1 | 82,7961", "B | 1 | 89,8007"]

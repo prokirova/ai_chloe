@@ -134,6 +134,7 @@ def test_model_that_never_fetches_gets_a_refusal_not_a_guess(env):
 
 def test_failed_fetch_means_no_factual_answer(env):
     env.agent.tools.fetch_url = lambda url=None, **kw: "Error: timed out"
+    env.agent.tools.browser_open = lambda url: "Error: browser unavailable"
     script(
         env,
         reply("", [call("fetch_url", url="https://docs.python.org/")]),

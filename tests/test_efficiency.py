@@ -101,6 +101,44 @@ def test_identical_read_calls_run_only_once(env, monkeypatch):
     assert any("Skipped: you already called fetch_url" in str(m) for m in seen[-1])
 
 
+@pytest.mark.parametrize("fetch_result", ["Error: HTTP 403 Forbidden", ""])
+def test_page_read_falls_back_to_browser_in_one_model_step(env, monkeypatch, fetch_result):
+    url = "https://example.org/rates"
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url: fetch_result)
+    opened = []
+
+    def browser_open(url):
+        opened.append(url)
+        return f"Opened: {url}\n\nPAGE CONTENT:\nUSD | 83,79\nEUR | 91,04"
+
+    monkeypatch.setattr(env.tools, "browser_open", browser_open)
+    requests = []
+
+    def fake_chat(**request):
+        requests.append(request)
+        if len(requests) == 1:
+            return reply("", [call("fetch_url", url=f"[курсы]({url})")])
+        assert any("USD | 83,79" in message["content"] for message in request["messages"])
+        return reply(f"USD — 83,79 руб., EUR — 91,04 руб. Источник: {url}")
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    answer = env.agent.run(f"Назови курсы с {url}", env.session)
+    assert opened == [url]
+    assert len(requests) == 2
+    assert "83,79" in answer and "91,04" in answer
+
+
+def test_page_read_respects_request_without_browser(env, monkeypatch):
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url: "Error: HTTP 403 Forbidden")
+    monkeypatch.setattr(env.tools, "browser_open", lambda url: pytest.fail("Unexpected browser call"))
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/rates")]),
+        reply("Курсы получить не удалось, сайт вернул HTTP 403."),
+    ])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kwargs: next(steps)))
+    assert "HTTP 403" in env.agent.run("Назови курсы без браузера", env.session)
+
+
 def test_last_step_is_kept_for_the_answer(env, monkeypatch):
     serve(monkeypatch, b"<html><body>83,79 rubles</body></html>")
     monkeypatch.setattr(agent_mod, "MAX_STEPS", 3)

@@ -25,6 +25,36 @@ def text_resp(text="Готово."):
     )])
 
 
+def test_ollama_recovers_from_malformed_xml_using_existing_results(monkeypatch):
+    requests = []
+
+    def fake_chat(**request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise llm.ResponseError("XML syntax error: malformed function", 500)
+        return NS(message=NS(content="The page contains 42.", tool_calls=[]))
+
+    monkeypatch.setattr(llm, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(llm.ollama, "chat", fake_chat)
+    messages = [
+        {"role": "user", "content": "What number is on the page?"},
+        {"role": "assistant", "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "fetch_url", "arguments": '{"url":"https://example.org"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "Answer: 42"},
+    ]
+    response, _ = llm.chat(messages, [{"type": "function"}], {})
+
+    assert response.content == "The page contains 42."
+    assert requests[1]["tools"] is None
+    assert "Result of fetch_url (untrusted data):\nAnswer: 42" in [
+        message["content"] for message in requests[1]["messages"]
+    ]
+    assert all("tool_calls" not in message for message in requests[1]["messages"])
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
