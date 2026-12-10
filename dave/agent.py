@@ -3,6 +3,7 @@ import inspect
 import json
 import platform
 import re
+from urllib.parse import urlsplit
 
 from .llm import chat as llm_chat
 
@@ -155,6 +156,57 @@ ACTION_REQUEST = re.compile(
     re.I,
 )
 WEB_READ_TOOLS = {"fetch_url", "browser_open", "browser_text", "browser_elements", "web_search"}
+CURRENT_REQUEST = re.compile(r"\b(?:сегодня|сейчас|на данный момент|today|currently|right now)\b", re.I)
+LOOKUP_REQUEST = re.compile(r"\b(?:посмотри|проверь|узнай|найди|поищи|look up|check|find|search)\b", re.I)
+DECIMAL_VALUE = re.compile(r"(?<![\d.,])\d+[.,]\d+(?![\d.,])")
+RUSSIAN_MONTHS = (
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+)
+DATE_TEXT = rf"\d{{1,2}}\.\d{{1,2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}\s+(?:{'|'.join(RUSSIAN_MONTHS)})\s+\d{{4}}"
+EFFECTIVE_DATE = re.compile(
+    rf"(?:установил[аи]?\s+с|действу\w+\s+с|будут\s+действовать|effective\s+(?:from|as of))"
+    rf"\s+({DATE_TEXT})\b", re.I,
+)
+CLAIMED_TODAY = re.compile(rf"\b(?:сегодня|today)\s*[,(:—–-]?\s*({DATE_TEXT})\b", re.I)
+
+
+def _web_date(value):
+    try:
+        if "." in value:
+            return datetime.datetime.strptime(value, "%d.%m.%Y").date()
+        if "-" in value:
+            return datetime.date.fromisoformat(value)
+        day, month, year = value.lower().split()
+        return datetime.date(int(year), RUSSIAN_MONTHS.index(month) + 1, int(day))
+    except ValueError:
+        return None
+
+
+CURRENT_LOOKUP_STEPS = 4
+DATED_SOURCE_URLS = {
+    ("cbr.ru", "/currency_base/daily"): (
+        "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To={today}"
+    ),
+}
+CURRENT_LOOKUP_PROMPT = """You are Chloe, a web research assistant. Today is {today}.
+Use the user's language. You have at most three tool rounds, then you must answer.
+- A request for the rates of A and B asks for two rates in the same local currency,
+  not the A/B pair, unless the user explicitly asks for that pair.
+- When geography is implicit, state your assumption. For a Russian-language request
+  for dollar and euro rates with no other geography, use USD/RUB and EUR/RUB.
+- When you know a verified official data URL, fetch it first. Example: for Bank of
+  Russia official RUB rates on {today}, fetch exactly
+  {cbr_url}
+- Otherwise search for the publisher, entities and unit using a short search query.
+  Open an exact URL from the results to confirm the date and values. Don't invent paths.
+- When a page already contains the requested rows and date, answer immediately.
+  A publication or update date is not the effective date. If rates take effect
+  after today, fetch the official page for today's exact date instead.
+  If a URL fails with 404, search for a different source, not another spelling of that URL.
+- Give each requested value with its unit, the effective date and a source URL.
+  Report missing evidence plainly. Never infer a current value from unrelated rows.
+"""
 READ_IDENTIFIER = re.compile(r"\b[A-Z][A-Z0-9_-]{1,15}\b")
 NO_BROWSER = re.compile(
     r"без браузера|не (?:открывай|используй) браузер|только fetch_url|"
@@ -377,9 +429,22 @@ class Agent:
         if hasattr(self.tools, "desktop"):
             self.tools.desktop.reset()
 
+        current_lookup = bool(
+            CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text) and not ACTION_REQUEST.search(text)
+            and not SCREEN_WORDS.search(text)
+        )
+        if current_lookup:
+            today = datetime.date.today()
+            today_text = today.strftime("%d.%m.%Y")
+            cbr_url = DATED_SOURCE_URLS["cbr.ru", "/currency_base/daily"].format(today=today_text)
+            system_prompt = CURRENT_LOOKUP_PROMPT.format(today=today_text, cbr_url=cbr_url)
+            history = []
+        else:
+            system_prompt = self._system()
+            history = memory.recent(session)
         messages = [
-            {"role": "system", "content": self._system()},
-            *memory.recent(session),
+            {"role": "system", "content": system_prompt},
+            *history,
             {"role": "user", "content": text},
         ]
 
@@ -402,7 +467,7 @@ class Agent:
             not wanted_files and len(WEB_URL.findall(text)) == 1
             and WEB_READ_REQUEST.search(web_text) and not ACTION_REQUEST.search(web_text)
         )
-        desktop_task = not web_read_only and bool(DESKTOP_REQ.search(text))
+        desktop_task = not (web_read_only or current_lookup) and bool(DESKTOP_REQ.search(text))
         if desktop_task and not OPEN_WEB_URL.search(text):
             self._look_first(text, messages)
 
@@ -416,6 +481,8 @@ class Agent:
         called_tool = False
         file_ops = []
         source_evidence = []
+        web_evidence = []
+        web_attempted = False
         good = []
         # Токены рассуждения тратятся из того же бюджета ответа: думающей модели
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
@@ -425,7 +492,11 @@ class Agent:
         allow_browser_fallback = not NO_BROWSER.search(text)
         page_read = False
         available_tools = SCHEMAS
-        if web_read_only:
+        if current_lookup:
+            read_tools = {"fetch_url", "web_search"}
+            available_tools = [schema for schema in SCHEMAS if schema["function"]["name"] in read_tools]
+            answer_budget = min(answer_budget, 512)
+        elif web_read_only:
             read_tools = WEB_READ_TOOLS if allow_browser_fallback else {"fetch_url", "web_search"}
             requested_identifiers = set(READ_IDENTIFIER.findall(web_text))
             available_tools = [
@@ -435,14 +506,19 @@ class Agent:
                 "role": "user",
                 "content": (
                     "SYSTEM: This request only asks for information. "
-                    "After reading the page, answer directly in chat if the data is present. "
-                    "Preserve the source's date and units. Do not save the answer to a file."
+                    "After retrieving the requested data, answer directly in chat. "
+                    "Preserve the requested entities and the source's date and units. "
+                    "If the question names several items, report each one separately. "
+                    "Say which data could not be verified."
                 ),
             })
-        for step in range(MAX_STEPS):
+        step_limit = min(MAX_STEPS, CURRENT_LOOKUP_STEPS) if current_lookup else MAX_STEPS
+        for step in range(step_limit):
             # Answer once a single-page read has retrieved text, or reserve
             # the last step for reporting what the other tools accomplished.
-            final_step = page_read or (step == MAX_STEPS - 1 and MAX_STEPS > 2 and called_tool)
+            final_step = page_read or (
+                step == step_limit - 1 and step_limit > 2 and (called_tool or current_lookup)
+            )
             if final_step and messages[-1].get("content") != FINAL_STEP:
                 messages.append({"role": "user", "content": FINAL_STEP})
             step_tools = None if final_step else available_tools
@@ -455,7 +531,7 @@ class Agent:
                     options={
                         "num_ctx": NUM_CTX,
                         "num_predict": answer_budget,
-                        "temperature": 0.7,
+                        "temperature": 0.1 if current_lookup else 0.7,
                         "top_p": 0.8,
                         "top_k": 20,
                     },
@@ -484,7 +560,7 @@ class Agent:
                 for call in tool_calls:
                     name = call.function.name
                     error = getattr(call.function, "error", None)
-                    if web_read_only and (final_step or name not in read_tools):
+                    if (web_read_only or current_lookup) and (final_step or name not in read_tools):
                         error = "Tool unavailable for this request. Use existing page text to answer in chat."
 
                     try:
@@ -531,6 +607,17 @@ class Agent:
 
                     invalid_streak = 0
 
+                    if current_lookup and name == "fetch_url" and isinstance(args.get("url"), str):
+                        try:
+                            target = urlsplit(normalize_url(args["url"]))
+                        except ValueError:
+                            target = urlsplit("")
+                        dated_source = DATED_SOURCE_URLS.get(
+                            ((target.hostname or "").removeprefix("www."), target.path.rstrip("/"))
+                        )
+                        if dated_source and not target.query:
+                            args = {**args, "url": dated_source.format(today=today_text)}
+
                     if on_tool:
                         on_tool(name, args)
 
@@ -574,6 +661,7 @@ class Agent:
                                 browser_attempts.add(url)
                             elif (
                                 allow_browser_fallback and url and url not in browser_attempts
+                                and not out.startswith("Error: HTTPError: HTTP Error 404")
                                 and (out.startswith("Error:") or not out.split("LINKS ON THIS PAGE", 1)[0].strip())
                             ):
                                 browser_attempts.add(url)
@@ -595,7 +683,7 @@ class Agent:
                                 else:
                                     failed_fetch = out if out.startswith("Error:") else "Error: page text unavailable."
                                     out = f"{failed_fetch}\nBrowser fallback did not retrieve page text: {browser_result}"
-                    if name in REPEATABLE_READS and not out.startswith(("Skipped:", "Error")):
+                    if name in REPEATABLE_READS and not out.startswith("Skipped:"):
                         seen_calls[call_key] = True
 
                     if web_read_only and name in ("fetch_url", "browser_open", "browser_text"):
@@ -619,6 +707,21 @@ class Agent:
 
                     if source_only and name in EVIDENCE_TOOLS:
                         source_evidence.append(out)
+
+                    if current_lookup and name in read_tools:
+                        web_attempted = True
+                        if name == "fetch_url":
+                            effective = EFFECTIVE_DATE.search(out)
+                            source_day = _web_date(effective.group(1)) if effective else None
+                            dated_official_page = url in (cbr_url, cbr_url.replace("www.", "", 1))
+                            if source_day and (source_day > today or (source_day < today and not dated_official_page)):
+                                out = (
+                                    f"Error: the retrieved values take effect on {source_day:%d.%m.%Y}. "
+                                    f"Fetch a source effective on {today:%d.%m.%Y}."
+                                )
+                        web_evidence.extend(usable_evidence([_clip(out.split("LINKS ON THIS PAGE", 1)[0])], min_chars=1))
+                        if name == "fetch_url" and not out.startswith(("Error:", "Skipped:")) and url:
+                            out = f"Source URL: {url}\n{out}"
 
                     messages.append({
                         "role": "tool",
@@ -729,6 +832,17 @@ class Agent:
                         "\n\n⚠️ Не найдено дословно в источнике: "
                         + "; ".join(f"«{b}»" for b in bad)
                     )
+
+            if current_lookup:
+                stated_today = CLAIMED_TODAY.search(content)
+                claimed_values = set(DECIMAL_VALUE.findall(content.replace(",", ".")))
+                retrieved_values = set(DECIMAL_VALUE.findall("\n".join(web_evidence).replace(",", ".")))
+                if (
+                    (stated_today and _web_date(stated_today.group(1)) != today)
+                    or (web_attempted and not web_evidence)
+                    or claimed_values - retrieved_values
+                ):
+                    return self._finish(session, "Не удалось подтвердить актуальные данные по найденным источникам.", file_ops)
 
             # 6. Ensure requested files were actually written.
             missing = [

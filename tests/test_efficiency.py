@@ -2,6 +2,7 @@
 
 Pages and values below are made-up samples; nothing touches the network.
 """
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -10,7 +11,7 @@ import pytest
 import dave.agent as agent_mod
 import dave.llm as llm
 import dave.tools as tools_module
-from dave.agent import FINAL_STEP, Agent
+from dave.agent import FINAL_STEP, RUSSIAN_MONTHS, Agent
 from dave.tools import Tools
 
 
@@ -99,6 +100,115 @@ def test_identical_read_calls_run_only_once(env, monkeypatch):
     env.agent.run("прочитай страницу", env.session, confirm=lambda q: True)
     assert asked == ["https://example.org/a"]
     assert any("Skipped: you already called fetch_url" in str(m) for m in seen[-1])
+
+
+def test_current_lookup_rejects_values_missing_from_search_results(env, monkeypatch):
+    monkeypatch.setattr(env.tools, "web_search", lambda query: "Официальные данные\nhttps://example.org/")
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url: "Error: HTTPError: HTTP Error 404: Not Found")
+    monkeypatch.setattr(env.tools, "browser_open", lambda url: pytest.fail("404 should not open a browser"))
+    steps = iter([
+        reply("", [call("web_search", query="курс сегодня")]),
+        reply("", [call("fetch_url", url="https://example.org/")]),
+        reply("Сегодня курс 83,2502 рубля."),
+    ])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(steps)))
+    result = env.agent.run("посмотри курс евро и доллара на сегодня", env.session)
+    assert "Не удалось подтвердить" in result
+    assert "83,2502" not in result
+
+
+def test_current_lookup_reserves_fourth_call_for_answer(env, monkeypatch):
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url: "Today: 12.34 mm of rain.")
+    requests = []
+
+    def fake_chat(**request):
+        requests.append(request)
+        if len(requests) <= 3:
+            return reply("", [call("fetch_url", url=f"https://example.org/{len(requests)}")])
+        return reply("Today: 12.34 mm of rain.")
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    result = env.agent.run("Look up rainfall today in Edinburgh", env.session)
+    assert result == "Today: 12.34 mm of rain."
+    assert len(requests) == 4
+    assert {tool["function"]["name"] for tool in requests[0]["tools"]} == {"web_search", "fetch_url"}
+    assert not requests[-1].get("tools")
+
+
+def test_current_lookup_excludes_values_effective_tomorrow(env, monkeypatch):
+    tomorrow = date.today() + timedelta(days=1)
+    monkeypatch.setattr(
+        env.tools, "fetch_url",
+        lambda url: f"Центральный банк установил с\n{tomorrow:%d.%m.%Y}\nCNY | 12,3324",
+    )
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/")]),
+        reply("Сегодня курс 12,3324 рубля."),
+    ])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(steps)))
+    result = env.agent.run("найди курс юаня сегодня", env.session)
+    assert "Не удалось подтвердить" in result
+    assert "12,3324" not in result
+
+
+def test_current_lookup_keeps_old_chat_out_and_rejects_wrong_today(env, monkeypatch):
+    today = date.today()
+    old = today - timedelta(days=2)
+    old_text = f"{old.day} {RUSSIAN_MONTHS[old.month - 1]} {old.year}"
+    agent_mod.memory.add(env.session, "assistant", f"Сегодня, {old_text}, курс — 83,25 рубля.")
+    monkeypatch.setattr(
+        env.tools, "fetch_url", lambda url: f"Банк установил с {today:%d.%m.%Y}\nUSD | 82,7961"
+    )
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/")]),
+        reply(f"Сегодня, {old_text}, курс — 82,7961 рубля."),
+    ])
+
+    def fake_chat(**request):
+        assert not any("83,25" in message["content"] for message in request["messages"])
+        return next(steps)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    result = env.agent.run("Посмотри курс доллара на сегодня", env.session)
+    assert "Не удалось подтвердить" in result
+    assert old_text not in result
+
+
+def test_current_lookup_rejects_old_rate_article(env, monkeypatch):
+    old = date.today() - timedelta(days=2)
+    old_text = f"{old.day} {RUSSIAN_MONTHS[old.month - 1]} {old.year}"
+    monkeypatch.setattr(
+        env.tools, "fetch_url", lambda url: f"Курсы будут действовать {old_text}. USD | 83,25"
+    )
+    steps = iter([
+        reply("", [call("fetch_url", url="https://example.org/")]),
+        reply("Сегодня курс 83,25 рубля."),
+    ])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **request: next(steps)))
+    result = env.agent.run("Посмотри курс доллара на сегодня", env.session)
+    assert "Не удалось подтвердить" in result
+    assert "83,25" not in result
+
+
+def test_current_lookup_pins_known_source_to_requested_day(env, monkeypatch):
+    today = date.today().strftime("%d.%m.%Y")
+    requested_urls = []
+
+    def fetch(url):
+        requested_urls.append(url)
+        return f"Банк России установил с {today}\nCNY | 12,3507"
+
+    monkeypatch.setattr(env.tools, "fetch_url", fetch)
+    steps = iter([
+        reply("", [call("fetch_url", url="https://cbr.ru/currency_base/daily/")]),
+        reply("Официальный курс — 12,3507 рубля."),
+    ])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(steps)))
+    result = env.agent.run("найди курс юаня сегодня", env.session)
+    assert "12,3507" in result
+    assert requested_urls == [
+        f"https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To={today}"
+    ]
 
 
 @pytest.mark.parametrize("fetch_result", ["Error: HTTP 403 Forbidden", ""])

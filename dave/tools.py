@@ -330,7 +330,11 @@ class Tools:
         return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())[:200]) or "(empty)"
 
     def read_file(self, path):
-        return _safe_path(path).read_text(errors="replace")[:8000]
+        file = _safe_path(path)
+        try:
+            return file.read_text(encoding="utf-8-sig")[:8000]
+        except UnicodeDecodeError:
+            return file.read_text(errors="replace")[:8000]
 
     # ---- tables ----
 
@@ -889,8 +893,13 @@ class Tools:
         for backend in ("auto", "duckduckgo", "bing", "brave"):
             try:
                 res = DDGS(timeout=8).text(query, max_results=6, backend=backend)
-                if res:
-                    return "\n\n".join(f"{r['title']}\n{r['href']}\n{r['body']}" for r in res)
+                results = [
+                    f"{r['title']}\n{r['href']}\n{r['body']}"
+                    for r in res or []
+                    if re.match(r"https?://[^/\s?#]+", r.get("href") or "", re.I)
+                ]
+                if results:
+                    return "\n\n".join(results)
             except Exception as e:
                 errors.append(f"{backend}: {str(e)[:70]}")
         return (
