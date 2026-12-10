@@ -141,6 +141,21 @@ SCREEN_WORDS = re.compile(
     re.I,
 )
 OPEN_WEB_URL = re.compile(r"\b(?:открой|open)\s+[<(\[]*https?://", re.I)
+WEB_URL = re.compile(r"https?://[^\s<>]+", re.I)
+WEB_READ_REQUEST = re.compile(
+    r"\b(?:назови|скажи|сообщи|перечисли|объясни|перескажи|прочитай|суммируй|"
+    r"tell me|summari[sz]e|read|list|explain)\b",
+    re.I,
+)
+ACTION_REQUEST = re.compile(
+    r"\b(?:сохран\w*|запиш\w*|записать|созда\w*|сделай|измени\w*|обнови\w*|"
+    r"добав\w*|отправ\w*|скачай|нажми|кликни|введи|запусти|закрой|"
+    r"переключи|загрузи|напиши|заполни|выключи|включи|запомни|save|write|create|make|edit|update|"
+    r"add|send|download|click|clicking|enter|run|close|switch|upload|fill)\b",
+    re.I,
+)
+WEB_READ_TOOLS = {"fetch_url", "browser_open", "browser_text", "browser_elements", "web_search"}
+READ_IDENTIFIER = re.compile(r"\b[A-Z][A-Z0-9_-]{1,15}\b")
 NO_BROWSER = re.compile(
     r"без браузера|не (?:открывай|используй) браузер|только fetch_url|"
     r"without (?:a |the )?browser|(?:do not|don't) use (?:a |the )?browser|"
@@ -381,12 +396,15 @@ class Agent:
             else:
                 return self._finish(session, quick, [])
 
-        desktop_task = bool(DESKTOP_REQ.search(text))
-
+        wanted_files = requested_files(text)
+        web_text = WEB_URL.sub("", text)
+        web_read_only = bool(
+            not wanted_files and len(WEB_URL.findall(text)) == 1
+            and WEB_READ_REQUEST.search(web_text) and not ACTION_REQUEST.search(web_text)
+        )
+        desktop_task = not web_read_only and bool(DESKTOP_REQ.search(text))
         if desktop_task and not OPEN_WEB_URL.search(text):
             self._look_first(text, messages)
-
-        wanted_files = requested_files(text)
 
         save_nudges = 0
         nudges = 0
@@ -405,13 +423,29 @@ class Agent:
         seen_calls = {}
         browser_attempts = set()
         allow_browser_fallback = not NO_BROWSER.search(text)
+        page_read = False
+        available_tools = SCHEMAS
+        if web_read_only:
+            read_tools = WEB_READ_TOOLS if allow_browser_fallback else {"fetch_url", "web_search"}
+            requested_identifiers = set(READ_IDENTIFIER.findall(web_text))
+            available_tools = [
+                schema for schema in SCHEMAS if schema["function"]["name"] in read_tools
+            ]
+            messages.append({
+                "role": "user",
+                "content": (
+                    "SYSTEM: This request only asks for information. "
+                    "After reading the page, answer directly in chat if the data is present. "
+                    "Preserve the source's date and units. Do not save the answer to a file."
+                ),
+            })
         for step in range(MAX_STEPS):
-            # The last step is kept for the answer: without it a task that is already done ends with
-            # "step limit reached" and no summary.
-            final_step = step == MAX_STEPS - 1 and MAX_STEPS > 2 and called_tool
-            if final_step:
+            # Answer once a single-page read has retrieved text, or reserve
+            # the last step for reporting what the other tools accomplished.
+            final_step = page_read or (step == MAX_STEPS - 1 and MAX_STEPS > 2 and called_tool)
+            if final_step and messages[-1].get("content") != FINAL_STEP:
                 messages.append({"role": "user", "content": FINAL_STEP})
-            step_tools = None if final_step else SCHEMAS
+            step_tools = None if final_step else available_tools
             try:
                 msg, history_msg = llm_chat(
                     messages=fit_context(
@@ -450,6 +484,8 @@ class Agent:
                 for call in tool_calls:
                     name = call.function.name
                     error = getattr(call.function, "error", None)
+                    if web_read_only and (final_step or name not in read_tools):
+                        error = "Tool unavailable for this request. Use existing page text to answer in chat."
 
                     try:
                         args = self._tool_arguments(
@@ -561,6 +597,17 @@ class Agent:
                                     out = f"{failed_fetch}\nBrowser fallback did not retrieve page text: {browser_result}"
                     if name in REPEATABLE_READS and not out.startswith(("Skipped:", "Error")):
                         seen_calls[call_key] = True
+
+                    if web_read_only and name in ("fetch_url", "browser_open", "browser_text"):
+                        page_text = out.split("LINKS ON THIS PAGE", 1)[0]
+                        if usable_evidence([page_text], min_chars=1):
+                            page_read = True
+                            matching_lines = [
+                                line for line in page_text.splitlines()
+                                if requested_identifiers.intersection(READ_IDENTIFIER.findall(line))
+                            ][:12]
+                            if matching_lines:
+                                out = "Matching lines from the page:\n" + "\n".join(matching_lines) + "\n\n" + out
 
                     print(
                         f"[tool] -> {out[:3000 if name == 'screen_read' else 500]}",

@@ -118,6 +118,43 @@ def test_error_is_reported_even_if_model_says_done(env):
     assert "Готово" not in answer
 
 
+@pytest.mark.parametrize("allowed", [True, False])
+def test_excel_cell_edit_reports_actual_outcome(env, allowed):
+    from openpyxl import Workbook, load_workbook
+
+    path = env.ws / "budget.xlsx"
+    workbook = Workbook()
+    workbook.active["A1"] = "keep"
+    sheet = workbook.create_sheet("Budget")
+    sheet["B2"] = 10
+    sheet["C2"] = "=B2*2"
+    workbook.save(path)
+    workbook.close()
+    original = path.read_bytes()
+
+    script(
+        env.monkeypatch,
+        reply("", [call("write_cell", path=path.name, cell="B2", value=42, sheet="Budget")]),
+        reply("Я изменил ячейку."),
+    )
+    answer = env.agent.run("Поставь 42 в Budget!B2 в budget.xlsx", env.session, confirm=lambda q: allowed)
+
+    assert str(path) in answer
+    if allowed:
+        assert answer.startswith("✅ Ячейка обновлена")
+        workbook = load_workbook(path)
+        try:
+            assert workbook["Budget"]["B2"].value == 42
+            assert workbook["Budget"]["C2"].value == "=B2*2"
+            assert workbook.active["A1"].value == "keep"
+        finally:
+            workbook.close()
+    else:
+        assert answer.startswith("⛔ Запись отменена")
+        assert "Я изменил" not in answer
+        assert path.read_bytes() == original
+
+
 def test_read_only_request_is_untouched(env):
     (env.ws / "n.txt").write_text("hello")
     script(env.monkeypatch, reply("", [call("read_file", path="n.txt")]), reply("В файле написано: hello"))

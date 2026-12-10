@@ -5,7 +5,7 @@ the user is told what the TOOL reported, and the model's text may not contradict
 """
 import re
 
-FILE_TOOLS = {"write_file", "append_file", "write_table", "set_formula", "fill_formula"}
+FILE_TOOLS = {"write_file", "append_file", "write_table", "write_cell", "set_formula", "fill_formula"}
 
 # Exact prefixes produced by dave.tools (a test keeps these in sync with the real tools).
 _SUCCESS = (
@@ -13,13 +13,14 @@ _SUCCESS = (
     ("File overwritten: ", "overwritten"),
     ("Text appended to: ", "appended"),
     ("Table created: ", "table"),
+    ("Cell updated successfully.", "cell"),
     ("Formula saved.", "formula"),
     ("Formula filled successfully.", "formula"),
 )
 
 # Words that make the model's text sound like "it worked".
 SUCCESS_CLAIM = re.compile(
-    r"создан|создал|записан|записал|сохран|обновл|дописан|добавлен|перезапис|успешно|готово|"
+    r"создан|создал|записан|записал|сохран|обновл|изменил|изменен|изменён|дописан|добавлен|перезапис|успешно|готово|"
     r"created|saved|written|wrote|appended|updated|overwr|success|done",
     re.I,
 )
@@ -38,7 +39,7 @@ def classify(result: str):
     r = (result or "").strip()
     for prefix, status in _SUCCESS:
         if r.startswith(prefix):
-            if status == "formula":
+            if status in ("cell", "formula"):
                 return status, _file_line(r)
             return status, r[len(prefix):].strip().splitlines()[0]
     if r.startswith("User declined"):
@@ -55,6 +56,8 @@ def format_line(status: str, detail: str) -> str:
         return f"✅ Текст добавлен в файл: {detail}"
     if status == "table":
         return f"✅ Таблица записана: {detail}"
+    if status == "cell":
+        return f"✅ Ячейка обновлена: {detail}"
     if status == "formula":
         return f"✅ Формулы записаны: {detail}"
     if status == "declined":

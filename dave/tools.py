@@ -520,7 +520,7 @@ class Tools:
             )
 
             if not self.confirm(question):
-                return "User declined. Workbook was not changed."
+                return f"User declined. Workbook was not changed: {p}"
 
             ws[cell] = value
 

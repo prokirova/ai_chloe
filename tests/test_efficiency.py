@@ -139,6 +139,47 @@ def test_page_read_respects_request_without_browser(env, monkeypatch):
     assert "HTTP 403" in env.agent.run("Назови курсы без браузера", env.session)
 
 
+def test_web_read_only_blocks_unadvertised_write(env, monkeypatch):
+    url = "https://example.org/rates"
+    serve(monkeypatch, PAGE.encode())
+    steps = iter([
+        reply("", [call("fetch_url", url=url)]),
+        reply("", [call("write_file", path="rates.txt", content="unrequested")]),
+        reply("USD — 83,79, EUR — 91,04"),
+    ])
+
+    def fake_chat(**request):
+        if request["tools"]:
+            names = {schema["function"]["name"] for schema in request["tools"]}
+            assert "fetch_url" in names
+            assert names.isdisjoint({"write_file", "write_cell", "run_shell"})
+        else:
+            assert FINAL_STEP in str(request["messages"])
+        return next(steps)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    assert "83,79" in env.agent.run(f"Назови курсы с {url}", env.session, confirm=lambda q: True)
+    assert not (env.workspace / "rates.txt").exists()
+
+
+def test_web_read_and_save_keeps_file_tools(env, monkeypatch):
+    url = "https://example.org/rates"
+    serve(monkeypatch, PAGE.encode())
+    steps = iter([
+        reply("", [call("fetch_url", url=url)]),
+        reply("", [call("write_table", path="rates.xlsx", columns=["USD"], rows=[[83.79]])]),
+        reply("Готово."),
+    ])
+
+    def fake_chat(**request):
+        assert "write_table" in {schema["function"]["name"] for schema in request["tools"]}
+        return next(steps)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    env.agent.run(f"Назови курсы с {url} и сохрани в rates.xlsx", env.session, confirm=lambda q: True)
+    assert (env.workspace / "rates.xlsx").is_file()
+
+
 def test_last_step_is_kept_for_the_answer(env, monkeypatch):
     serve(monkeypatch, b"<html><body>83,79 rubles</body></html>")
     monkeypatch.setattr(agent_mod, "MAX_STEPS", 3)
