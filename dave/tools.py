@@ -1,13 +1,22 @@
 """Tools the agent can call. Anything risky asks for confirmation first."""
+import json
+import os
 import re
 import subprocess
+import tempfile
+from itertools import zip_longest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import apps, memory
 from .desktop import Desktop
-from .config import BLOCKED, HOME, WORKDIR
+from .config import BLOCKED, HOME, MAX_TOOL_CHARS, WEB_BLOCKED_DOMAINS, WORKDIR
 
-RISKY_CLICK = re.compile(r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b", re.I)
+RISKY_CLICK = re.compile(
+    r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b"
+    r"|\b(?:купить|оплатить|отправить|подтвердить|удалить|оформить)\b",
+    re.I,
+)
 
 
 def _ssl_context():
@@ -37,11 +46,36 @@ def _decode(body: bytes, header_charset=None) -> str:
         return body.decode("utf-8", "replace")
 
 
+def _ascii_domain(domain):
+    return domain.strip(".").encode("idna").decode("ascii").lower()
+
+
+_BLOCKED_WEB_HOSTS = tuple(_ascii_domain(domain) for domain in WEB_BLOCKED_DOMAINS)
+
+
+def _web_url_blocked(url):
+    try:
+        host = _ascii_domain(urlsplit(url).hostname or "")
+    except (ValueError, UnicodeError):
+        return True
+    return any(host == domain or host.endswith("." + domain) for domain in _BLOCKED_WEB_HOSTS)
+
+
 def _http_get(url: str, timeout: int = 15, limit: int = 1_500_000):
     """Download a URL. Returns (final_url, content_type_charset, raw_bytes)."""
     import urllib.request
+
+    class AllowedRedirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if _web_url_blocked(newurl):
+                raise PermissionError("Website blocked by the domain filter.")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    if _web_url_blocked(url):
+        raise PermissionError("Website blocked by the domain filter.")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) DaveLocal"})
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as r:
+    opener = urllib.request.build_opener(AllowedRedirects(), urllib.request.HTTPSHandler(context=_ssl_context()))
+    with opener.open(req, timeout=timeout) as r:
         return r.geturl(), r.headers.get_content_charset(), r.read(limit)
 
 
@@ -60,6 +94,23 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
     Plain tag stripping puts a site's whole navigation first, and the 6500-character limit then cuts off the data.
     """
     import html as _html
+    structured = []
+    for script in re.findall(
+        r"""(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""", raw_html
+    ):
+        try:
+            data = json.loads(script)
+        except ValueError:
+            continue
+        nodes = data if isinstance(data, list) else [data]
+        if isinstance(data, dict) and isinstance(data.get("@graph"), list):
+            nodes += data["@graph"]
+        for record in nodes:
+            if not isinstance(record, dict):
+                continue
+            name, start = record.get("name"), record.get("startDate")
+            if isinstance(name, str) and isinstance(start, str) and re.match(r"\d{4}-\d{2}-\d{2}", start):
+                structured.append(f"{name[:180]} | startDate: {start[:40]}")
     h = re.sub(r"(?is)<(script|style|noscript|svg|iframe|template)\b.*?</\1>|<!--.*?-->", " ", raw_html)
     if "<html" not in h[:3000].lower() and "<body" not in h[:3000].lower():
         return re.sub(r"\s+", " ", _html.unescape(re.sub(r"(?s)<[^>]+>", " ", h))).strip()  # XML and other non-pages
@@ -68,6 +119,10 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
         h = re.sub(r"(?is)<(nav|aside|form)\b.*?</\1>", " ", m.group(2))
     else:
         h = re.sub(r"(?is)<(nav|header|footer|aside|form)\b.*?</\1>", " ", h)
+    h = re.sub(
+        r"""(?is)<time\b[^>]*\bdatetime\s*=\s*["']([^"']+)["'][^>]*>(.*?)</time>""",
+        r"\2 (\1)", h,
+    )
     h = re.sub(r"(?is)<h([1-6])\b[^>]*>(.*?)</h\1>",
                lambda x: "\n## " + re.sub(r"<[^>]+>", " ", x.group(2)) + "\n", h)
     h = re.sub(r"(?is)<tr\b[^>]*>(.*?)</tr\s*>", _table_row, h)
@@ -75,6 +130,11 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
     h = re.sub(r"(?is)</tr\s*>", "\n", h)
     h = re.sub(rf"(?is)<br\s*/?>|{_BLOCK_END}", "\n", h)
     text = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", h))
+    text = re.sub(
+        r"\b(1[0-2]|0?[1-9])[:.]([0-5]\d)\s*([ap])\.?m\.?\b",
+        lambda m: f"{m[0]} ({int(m[1]) % 12 + (12 if m[3].lower() == 'p' else 0):02d}:{m[2]})",
+        text, flags=re.I,
+    )
     lines, seen = [], set()
     for line in text.split("\n"):
         line = re.sub(r"[ \t\u00a0]+", " ", line).strip()
@@ -84,6 +144,8 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
             lines.append(line)
     if len("\n".join(lines)) > limit:  # does not fit: drop menu-like lines (short, no digits, not a heading/table row)
         lines = [ln for ln in lines if ln.startswith("## ") or "|" in ln or re.search(r"\d", ln) or len(ln) >= 25]
+    if structured:
+        lines.insert(0, "Structured dates from the page:\n" + "\n".join(dict.fromkeys(structured))[:1600])
     return "\n".join(lines)
 
 
@@ -128,7 +190,7 @@ def _links_section(raw_html: str, base_url: str, limit: int = 25, max_chars: int
         if href.startswith("#") or link.split("#")[0] == base_url.split("#")[0]:
             continue  # same-page anchors are not new pages
         label = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", label))).strip(" ¶")[:60]
-        if not label or not link.startswith("http") or link in seen:
+        if not label or not link.startswith("http") or link in seen or _web_url_blocked(link):
             continue
         seen.add(link)
         line = f"- {label} -> {link}"
@@ -159,6 +221,35 @@ def _safe_path(p: str) -> Path:
     return path
 
 
+def _save_workbook(workbook, path, sheet, bounds):
+    """Verify the edited range in a staged workbook before replacing the file."""
+    from openpyxl import load_workbook
+    from math import isclose
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        workbook.save(staged)
+        check = load_workbook(staged, read_only=True)
+        try:
+            expected = sheet.iter_rows(**bounds, values_only=True)
+            saved = check[sheet.title].iter_rows(**bounds, values_only=True)
+            for original, actual in zip_longest(expected, saved):
+                if original is None or actual is None:
+                    raise ValueError("Saved range has a different number of rows")
+                for value, stored in zip(original, actual):
+                    if value == stored or (value == "" and stored is None):
+                        continue
+                    if isinstance(value, float) and isinstance(stored, (int, float)) and isclose(value, stored, rel_tol=1e-15):
+                        continue
+                    raise ValueError("Saved cell differs from the requested value")
+        finally:
+            check.close()
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 class Browser:
     """Its own Chrome profile: your normal tabs and passwords are never visible to it."""
 
@@ -171,8 +262,13 @@ class Browser:
         from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
         try:
+            rules = ", ".join(
+                f"MAP {pattern} ~NOTFOUND"
+                for domain in _BLOCKED_WEB_HOSTS for pattern in (domain, f"*.{domain}", f"*.{domain}.")
+            )
             self.ctx = self.pw.chromium.launch_persistent_context(
-                str(HOME / "browser-profile"), headless=False, viewport={"width": 1280, "height": 800}
+                str(HOME / "browser-profile"), headless=False, viewport={"width": 1280, "height": 800},
+                service_workers="block", args=[f"--host-resolver-rules={rules}"],
             )
         except Exception as e:
             self.pw.stop()
@@ -182,12 +278,14 @@ class Browser:
                 "python -m playwright install chromium  (then restart). Meanwhile use fetch_url instead. "
                 f"Details: {str(e)[:120]}"
             )
+        self.ctx.route("**/*", lambda route: route.abort() if _web_url_blocked(route.request.url) else route.continue_())
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
 
     def open(self, url):
-        self._ensure()
-
         url = normalize_url(url)
+        if _web_url_blocked(url):
+            return "Error: website blocked by the domain filter."
+        self._ensure()
 
         response = self.page.goto(
             url,
@@ -196,14 +294,6 @@ class Browser:
         )
         if response is not None and response.status >= 400:
             return f"Error: browser received HTTP {response.status} for {self.page.url}"
-
-        try:
-            self.page.wait_for_load_state(
-                "networkidle",
-                timeout=5000
-            )
-        except Exception:
-            pass
 
         title = self.page.title()
 
@@ -231,8 +321,6 @@ class Browser:
                 timeout=10000,
             )
 
-            self.page.wait_for_timeout(1500)
-
             selectors = [
                 "main",
                 "article",
@@ -245,9 +333,11 @@ class Browser:
             for selector in selectors:
                 try:
                     locator = self.page.locator(selector).first
+                    if not locator.count():
+                        continue
                     content = locator.inner_text(timeout=5000).strip()
 
-                    if len(content) > 1000:
+                    if len(content) > 1000 or (selector == "body" and content):
                         print(
                             f"[browser] extracted {len(content)} chars "
                             f"from {selector}",
@@ -290,10 +380,13 @@ class Browser:
         except Exception:
             pass
 
+        content = self.text()
+        if content.startswith(("Page extraction error:", "ERROR:")):
+            return f"Unverified: clicked {target}, but the page could not be inspected. {content}"
         return (
             f"Clicked: {target}\n"
             f"Current URL: {self.page.url}\n"
-            f"PAGE CONTENT:\n{self.text()}"
+            f"PAGE CONTENT:\n{content}"
         )
 
     def fill(self, target, value):
@@ -305,18 +398,59 @@ class Browser:
         ):
             try:
                 loc.first.fill(value, timeout=3000)
-                return f"Filled '{target}'"
             except Exception:
                 continue
+            try:
+                actual = loc.first.evaluate("el => el.isContentEditable ? el.innerText : el.value")
+            except Exception:
+                return "Unverified: field could not be inspected after filling."
+            if actual != value:
+                return "Unverified: field value differs after filling."
+            return f"Filled '{target}'"
         return f"Could not find a field matching '{target}'"
 
     def current(self):
         return self.page.url if self.page else "(no page open)"
 
 
+TOOL_GROUPS = {
+    "files": {"list_dir", "read_file", "write_file", "append_file"},
+    "tables": {"read_table", "write_table", "write_cell", "read_formulas", "set_formula", "fill_formula"},
+    "web": {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements", "browser_click", "browser_fill"},
+    "desktop": {"open_app", "list_apps", "close_app", "list_windows", "switch_window", "screen_read",
+                "click", "type_text", "press_keys", "scroll"},
+    "shell": {"run_shell"},
+    "memory": {"recall", "remember"},
+}
+
+FILE_ARGUMENTS = {"filename": "path", "file_path": "path", "file": "path", "name": "path",
+                  "text": "content", "contents": "content", "data": "content", "body": "content"}
+
+
+def normalize_arguments(name, arguments):
+    if name not in TOOL_GROUPS["files"] and name not in TOOL_GROUPS["tables"]:
+        return arguments
+    args = arguments.copy()
+    for alias, canonical in FILE_ARGUMENTS.items():
+        if alias in args and canonical in PARAMETERS[name]["properties"]:
+            args.setdefault(canonical, args.pop(alias))
+    return args
+
+
+class FileContent(str):
+    """Distinguish successful reads of arbitrary text from tool status messages."""
+
+
 class Tools:
     def __init__(self):
+        self.session = "cli"
+        self.message_id = None
+        self.selected_group = None
+        self.groups = set()
+        self.pending_steps = []
         self.confirm = lambda q: False
+        self.require_confirmation = False
+        self.sending = False
         self.browser = Browser()
         self.desktop = Desktop()
 
@@ -329,12 +463,25 @@ class Tools:
             return f"Error: {p} does not exist. The working folder is {WORKDIR}."
         return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())[:200]) or "(empty)"
 
-    def read_file(self, path):
+    def read_file(self, path, tail_lines=None):
+        from collections import deque
+
         file = _safe_path(path)
-        try:
-            return file.read_text(encoding="utf-8-sig")[:8000]
-        except UnicodeDecodeError:
-            return file.read_text(errors="replace")[:8000]
+        if tail_lines is not None and (type(tail_lines) is not int or not 1 <= tail_lines <= 200):
+            return "Error: tail_lines must be an integer from 1 to 200."
+        with file.open(encoding="utf-8-sig", errors="replace") as stream:
+            if tail_lines is not None:
+                tail = "".join(deque(stream, maxlen=tail_lines))
+                limit = max(1, min(8000, MAX_TOOL_CHARS))
+                if len(tail) > limit:
+                    marker = "[...truncated at the start]\n"
+                    keep = limit - len(marker)
+                    return FileContent(marker + tail[-keep:] if keep > 0 else tail[-limit:])
+                return FileContent(tail)
+            preview = stream.read(8001)
+        if len(preview) > 8000:
+            return FileContent(preview[:8000] + "\n[...truncated, use read_file with tail_lines to read the end]")
+        return FileContent(preview)
 
     # ---- tables ----
 
@@ -407,7 +554,7 @@ class Tools:
         return json.dumps(result, ensure_ascii=False, default=str)
 
     def write_table(self, path, columns, rows, **kw):
-        """Create or overwrite a CSV/XLSX table after confirmation."""
+        """Create a CSV/XLSX table or replace one after confirmation."""
         import csv
 
         p = _safe_path(path)
@@ -443,14 +590,15 @@ class Tools:
             f"First rows: {preview_rows}"
         )
 
-        action = "OVERWRITE existing table" if p.exists() else "CREATE new table"
+        exists = p.exists()
+        action = "OVERWRITE existing table" if exists else "CREATE new table"
         question = (
             f"{action}:\n{p}\n"
             f"{len(rows)} rows, {len(columns)} columns\n"
             f"---\n{preview[:1000]}"
         )
 
-        if not self.confirm(question):
+        if (exists or self.require_confirmation) and not self.confirm(question):
             return f"User declined. Table was not changed: {p}"
 
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -460,6 +608,10 @@ class Tools:
                 writer = csv.writer(f)
                 writer.writerow(columns)
                 writer.writerows(rows)
+            with p.open(encoding="utf-8-sig", newline="") as f:
+                for expected, actual in zip_longest([columns, *rows], csv.reader(f)):
+                    if expected is None or actual != ["" if value is None else str(value) for value in expected]:
+                        return "Unverified: saved CSV differs from the requested table."
 
         else:
             try:
@@ -474,7 +626,8 @@ class Tools:
             for row in rows:
                 worksheet.append([_cell(v) for v in row])
 
-            workbook.save(p)
+            _save_workbook(workbook, p, worksheet, dict(min_row=1, max_row=len(rows) + 1,
+                                                        min_col=1, max_col=len(columns)))
             workbook.close()
 
         return (
@@ -485,7 +638,7 @@ class Tools:
 
 
     def write_cell(self, path, cell, value, sheet=None, **kw):
-        """Write a value into one XLSX cell after confirmation."""
+        """Write a value into one XLSX cell."""
         from openpyxl import load_workbook
         from openpyxl.utils.cell import coordinate_from_string
         from openpyxl.utils.exceptions import CellCoordinatesException
@@ -520,10 +673,11 @@ class Tools:
                 f"WRITE CELL in {p}\n"
                 f"Sheet: {ws.title}\n"
                 f"Cell: {cell}\n"
+                f"Current value: {ws[cell].value!r}\n"
                 f"Value: {value!r}"
             )
 
-            if not self.confirm(question):
+            if self.require_confirmation and not self.confirm(question):
                 return f"User declined. Workbook was not changed: {p}"
 
             ws[cell] = value
@@ -534,7 +688,8 @@ class Tools:
                 wb.calculation.calcMode = "auto"
 
             sheet_name = ws.title
-            wb.save(p)
+            edited = ws[cell]
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column))
 
             return (
                 f"Cell updated successfully.\n"
@@ -553,7 +708,7 @@ class Tools:
 
 
     def set_formula(self, path, cell, formula, sheet=None, **kw):
-        """Write an Excel formula into one cell after confirmation."""
+        """Write an Excel formula into one cell."""
         import json
         from openpyxl import load_workbook
         from openpyxl.utils.cell import coordinate_from_string
@@ -585,7 +740,7 @@ class Tools:
                 f"Formula: {formula}"
             )
 
-            if not self.confirm(question):
+            if self.require_confirmation and not self.confirm(question):
                 wb.close()
                 return "User declined. Workbook was not changed."
 
@@ -596,7 +751,8 @@ class Tools:
             wb.calculation.forceFullCalc = True
             wb.calculation.calcMode = "auto"
 
-            wb.save(p)
+            edited = ws[cell]
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column))
             wb.close()
 
             return (
@@ -667,7 +823,7 @@ class Tools:
                 f"Cells to fill: {cell_count}"
             )
 
-            if not self.confirm(
+            if self.require_confirmation and not self.confirm(
                 f"FILL FORMULA in {p}\nSheet: {ws.title}\n{preview}"
             ):
                 wb.close()
@@ -689,7 +845,7 @@ class Tools:
             wb.calculation.forceFullCalc = True
             wb.calculation.calcMode = "auto"
 
-            wb.save(p)
+            _save_workbook(wb, p, ws, dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col))
             wb.close()
 
             return (
@@ -708,7 +864,7 @@ class Tools:
         """Read formulas and cached results from an XLSX range."""
         import json
         from openpyxl import load_workbook
-        from openpyxl.utils.cell import range_boundaries
+        from openpyxl.utils.cell import get_column_letter, range_boundaries
         from openpyxl.utils.exceptions import CellCoordinatesException
 
         p = _safe_path(path)
@@ -748,22 +904,21 @@ class Tools:
 
             result = []
 
-            for row in formula_ws[cell_range]:
+            bounds = dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col, values_only=True)
+            formula_rows = formula_ws.iter_rows(**bounds)
+            value_rows = values_ws.iter_rows(**bounds)
+            for row_number, (formulas, values) in enumerate(zip(formula_rows, value_rows), start=min_row):
                 row_result = []
-
-                for formula_cell in row:
-                    value_cell = values_ws[formula_cell.coordinate]
-                    formula = formula_cell.value
-
+                for column, (formula, value) in enumerate(zip(formulas, values), start=min_col):
                     row_result.append({
-                        "cell": formula_cell.coordinate,
+                        "cell": f"{get_column_letter(column)}{row_number}",
                         "formula": (
                             formula
                             if isinstance(formula, str)
                             and formula.startswith("=")
                             else None
                         ),
-                        "value": value_cell.value,
+                        "value": value,
                     })
 
                 result.append(row_result)
@@ -792,7 +947,7 @@ class Tools:
 
 
     def write_file(self, path=None, content=None, **kw):
-        """Create or overwrite a file after explicit confirmation."""
+        """Create a file or replace one after confirmation."""
         path = path or kw.get("filename") or kw.get("file_path") or kw.get("file") or kw.get("name")
 
         if content is None:
@@ -823,17 +978,19 @@ class Tools:
             f"({len(content)} chars)\n---\n{preview}"
         )
 
-        if not self.confirm(question):
+        if (exists or self.require_confirmation) and not self.confirm(question):
             return f"User declined. File was not changed: {p}"
 
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+        if p.read_bytes() != content.replace("\n", os.linesep).encode("utf-8"):
+            return "Unverified: saved file content differs from the requested text."
 
         return f"File {'overwritten' if exists else 'created'}: {p}"
 
 
     def append_file(self, path=None, content=None, **kw):
-        """Append text to an existing file after explicit confirmation."""
+        """Append text to an existing file."""
         path = path or kw.get("filename") or kw.get("file_path") or kw.get("file")
 
         if content is None:
@@ -864,11 +1021,19 @@ class Tools:
             f"({len(content)} chars)\n---\n{preview}"
         )
 
-        if not self.confirm(question):
+        if self.require_confirmation and not self.confirm(question):
             return f"User declined. File was not changed: {p}"
 
-        with p.open("a", encoding="utf-8") as file:
-            file.write(content)
+        data = content.replace("\n", os.linesep).encode("utf-8")
+        try:
+            with p.open("a+b") as file:
+                start = file.seek(0, os.SEEK_END)
+                file.write(data)
+                file.seek(start)
+                if file.read(len(data)) != data:
+                    return "Unverified: appended content differs from the requested text."
+        except OSError as exc:
+            return f"Unverified: check the file before retrying the append. {exc}"
 
         return f"Text appended to: {p}"
 
@@ -889,36 +1054,35 @@ class Tools:
         if not query:
             return "Error: web_search needs 'query'."
         from ddgs import DDGS
-        errors = []
-        for backend in ("auto", "duckduckgo", "bing", "brave"):
-            try:
-                res = DDGS(timeout=8).text(query, max_results=6, backend=backend)
-                results = [
-                    f"{r['title']}\n{r['href']}\n{r['body']}"
-                    for r in res or []
-                    if re.match(r"https?://[^/\s?#]+", r.get("href") or "", re.I)
-                ]
-                if results:
-                    return "\n\n".join(results)
-            except Exception as e:
-                errors.append(f"{backend}: {str(e)[:70]}")
+        try:
+            res = DDGS(timeout=8).text(query, max_results=10, backend="auto")
+            results = [
+                f"{r['title']}\n{r['href']}\n{r['body']}"
+                for r in res or []
+                if re.match(r"https?://[^/\s?#]+", r.get("href") or "", re.I)
+                and not _web_url_blocked(r["href"])
+            ]
+            if results:
+                return "\n\n".join(results[:6])
+            detail = "no permitted results"
+        except Exception as e:
+            detail = str(e)[:100]
         return (
-            "SEARCH FAILED (" + "; ".join(errors) + "). Tell the user web search is unavailable right now "
-            "(a VPN or network problem is likely). Do NOT answer current facts from memory. "
-            "You may try fetch_url on an official site instead."
+            f"SEARCH FAILED ({detail}). Use a known official source URL if available. Do not guess a path. "
+            "Report missing evidence instead of answering from memory."
         )
 
-    def fetch_url(self, url=None, **kw):
+    def fetch_url(self, url=None, *, timeout=15, **kw):
         """Download a web page and return its plain text plus its links (no browser needed)."""
-        import html as _html
         from urllib.error import HTTPError
-        from urllib.parse import urljoin
         url = url or kw.get("link") or kw.get("page")
         if not url:
             return "Error: fetch_url needs 'url'."
         url = normalize_url(url)
+        if _web_url_blocked(url):
+            return "Error: website blocked by the domain filter."
         try:
-            final_url, charset, body = _http_get(url)
+            final_url, charset, body = _http_get(url, timeout=timeout)
         except HTTPError as exc:
             if exc.code != 403:
                 raise
@@ -927,9 +1091,9 @@ class Tools:
                 "If browser access is allowed for this task, use browser_open with the same URL."
             )
         raw = _decode(body, charset)
-        raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
         text = _page_text(raw)[:6500]
-        return text + _links_section(raw, final_url)
+        link_html = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
+        return text + _links_section(link_html, final_url)
 
     def browser_open(self, url):
         return self.browser.open(url)
@@ -941,7 +1105,7 @@ class Tools:
         return self.browser.elements()
 
     def browser_click(self, target):
-        if RISKY_CLICK.search(target) and not self.confirm(
+        if (RISKY_CLICK.search(target) or (self.require_confirmation and not self.sending)) and not self.confirm(
             f"About to click '{target}' on {self.browser.current()}. Allow?"
         ):
             return "User declined."
@@ -953,6 +1117,8 @@ class Tools:
     # ---- apps ----
     def open_app(self, name=None, **kw):
         name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
+        if name and self.require_confirmation and not self.sending and not self.confirm(f"Open '{name}'?"):
+            return "User declined. App was not opened."
         return apps.open_app(name)
 
     def list_apps(self, filter="", **kw):
@@ -969,6 +1135,8 @@ class Tools:
         name = name or kw.get("window") or kw.get("app") or kw.get("title")
         if not name:
             return "Error: switch_window needs 'name'."
+        if self.require_confirmation and not self.sending and not self.confirm(f"Switch to '{name}'?"):
+            return "User declined. Window was not switched."
         return self.desktop.switch_window(name)
 
     def close_app(self, name=None, force="false", **kw):
@@ -979,20 +1147,82 @@ class Tools:
 
     def click(self, target=None, button="left", double="false", **kw):
         target = target if target is not None else kw.get("item") or kw.get("text") or kw.get("number")
-        return self.desktop.click(target, button, double, confirm=self.confirm)
+        return self.desktop.click(
+            target, button, double, confirm=self.confirm,
+            require_confirmation=self.require_confirmation and not self.sending,
+        )
 
     def type_text(self, text=None, enter="false", window="", **kw):
         text = text if text is not None else kw.get("content") or kw.get("value")
-        return self.desktop.type_text(text, kw.get("press_enter", enter), window)
+        enter = kw.get("press_enter", enter)
+        submits = self.sending and str(enter).lower() in ("true", "1", "yes", "да")
+        if submits or (self.require_confirmation and not self.sending):
+            action = "Type text and press Enter" if submits else "Type text"
+            if not self.confirm(f"{action} in '{window or 'active window'}'?"):
+                return "User declined. No text was entered."
+        return self.desktop.type_text(text, enter, window)
 
     def press_keys(self, keys=None, window="", **kw):
-        return self.desktop.press_keys(keys or kw.get("key") or kw.get("hotkey") or kw.get("combo"), window)
+        keys = keys or kw.get("key") or kw.get("hotkey") or kw.get("combo")
+        submits = self.sending and re.search(r"\b(?:enter|return|ввод)\b", str(keys), re.I)
+        if submits or (self.require_confirmation and not self.sending):
+            if not self.confirm(f"Press '{keys}' in '{window or 'active window'}'?"):
+                return "User declined. No keys were sent."
+        return self.desktop.press_keys(keys, window)
 
     def scroll(self, direction="down", amount="5", window="", **kw):
         return self.desktop.scroll(direction, amount, window)
 
     # ---- memory ----
+    def select_tools(self, group):
+        if not isinstance(group, str) or group not in TOOL_GROUPS:
+            return "Error: choose a group from " + ", ".join(TOOL_GROUPS)
+        self.groups.add(group)
+        self.selected_group = group
+        return "Available tools: " + ", ".join(sorted(TOOL_GROUPS[group]))
+
+    def plan_task(self, steps):
+        """Record an ordered plan; the runner advances it using actual tool results."""
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+            return "Error: provide 1-12 ordered steps."
+        plan = []
+        for step in steps:
+            if (not isinstance(step, dict) or not isinstance(step.get("tool"), str)
+                    or step["tool"] not in ACTIONS or not isinstance(step.get("args", {}), dict)
+                    or not isinstance(step.get("expect", ""), str)):
+                return "Error: each step needs a known tool, optional args object and optional expected text."
+            if "args" in step:
+                name = step["tool"]
+                args = normalize_arguments(name, step["args"])
+                fields = PARAMETERS[name]["properties"]
+                if args.keys() - fields.keys():
+                    return f"Error: invalid arguments in plan for {name}. Use only {', '.join(fields)} or omit args."
+                step = {**step, "args": args}
+            plan.append(step)
+        self.pending_steps = plan
+        self.groups.update(group for group, names in TOOL_GROUPS.items() if any(s["tool"] in names for s in steps))
+        return f"Plan recorded. Next: {steps[0]['tool']}"
+
+    def recall(self, query):
+        if not isinstance(query, str) or not query.strip():
+            return "Error: recall needs search words."
+        rows = memory.search(query, self.session, before=self.message_id)
+        results = []
+        terms = sorted(re.findall(r"[^\W_]+", query.casefold()), key=len, reverse=True)
+        for kind, body in rows:
+            if len(body) > 650:
+                folded = body.casefold()
+                match = next((folded.index(term) for term in terms if term in folded), 0)
+                start = max(0, min(match - 200, len(body) - 650))
+                body = ("…" if start else "") + body[start:start + 650] + ("…" if start + 650 < len(body) else "")
+            results.append(f"[{kind}] {body}")
+        return "\n".join(results) or "No matching memories."
+
     def remember(self, fact):
+        if not isinstance(fact, str) or not fact.strip():
+            return "Error: remember needs a non-empty fact."
+        if self.require_confirmation and not self.confirm(f"Remember this fact?\n{fact}"):
+            return "User declined."
         memory.remember(fact)
         return "Saved."
 
@@ -1024,9 +1254,22 @@ def _t(name, desc, props=None, required=None):
 
 
 
+ACTIONS = sorted(set().union(*TOOL_GROUPS.values()))
 SCHEMAS = [
+    _t("select_tools", "Enable tools for another part of this request.", {
+        "group": {"type": "string", "enum": list(TOOL_GROUPS)}
+    }),
+    _t("plan_task", "List remaining tools in order. Use only tool names. Execute each action separately.", {"steps": {
+           "type": "array", "minItems": 1, "maxItems": 12,
+           "items": {"type": "object", "properties": {
+               "tool": {"type": "string", "enum": ACTIONS},
+           }, "required": ["tool"], "additionalProperties": False},
+       }}),
+    _t("recall", "Search saved facts and earlier messages from this conversation.", {"query": "Search words"}),
     _t("list_dir", "List files in a folder.", {"path": "Folder path. Leave empty or use . for the working folder"}, []),
-    _t("read_file", "Read a text file.", {"path": "File path"}),
+    _t("read_file", "Read the start or end of a text file. For the last lines, set tail_lines. No shell needed.",
+       {"path": "File path", "tail_lines": {"type": "integer", "description": "Read the last 1-200 lines."}},
+       ["path"]),
 
     _t(
         "read_table",
@@ -1043,7 +1286,7 @@ SCHEMAS = [
     ),
     _t(
         "write_table",
-        "Create or overwrite a CSV or XLSX table. Requires user confirmation. "
+        "Create or overwrite a CSV or XLSX table. Overwriting requires confirmation. "
         "Pass columns as a list of strings and rows as a list of lists. "
         "Every row must contain exactly one value per column.",
         {
@@ -1067,12 +1310,12 @@ SCHEMAS = [
         ["path", "columns", "rows"],
     ),
 
-    _t("write_file", "Create a NEW file, or replace the ENTIRE contents of an existing one (asks the user).", {"path": "File path", "content": "Full file content"}),
+    _t("write_file", "Create a NEW file, or replace the ENTIRE contents of an existing one (replacement requires confirmation).", {"path": "File path", "content": "Full file content"}),
 
     _t(
         "write_cell",
         "Write a text value or number into one cell of an existing XLSX workbook. "
-        "Preserves other cells and requires user confirmation. "
+        "Preserves other cells. "
         "For formulas, prefer set_formula.",
         {
             "path": "Path to existing XLSX workbook",
@@ -1089,7 +1332,7 @@ SCHEMAS = [
     _t(
         "set_formula",
         "Write an Excel formula into one XLSX cell. "
-        "Requires user confirmation. Formula must start with =.",
+        "Formula must start with =.",
         {
             "path": "Path to XLSX workbook",
             "cell": "Target cell, e.g. E2",
@@ -1102,7 +1345,7 @@ SCHEMAS = [
         "fill_formula",
         "Fill a formula across an XLSX range. "
         "Automatically adjusts relative cell references. "
-        "Requires user confirmation. Source cell must be inside target range.",
+        "Source cell must be inside target range.",
         {
             "path": "Path to XLSX workbook",
             "source_cell": "Cell containing the original formula, e.g. E2",
@@ -1113,7 +1356,7 @@ SCHEMAS = [
     ),
     _t(
         "read_formulas",
-        "Read formulas and cached results from an XLSX cell range.",
+        "Read exact XLSX cell addresses and values from a named sheet and range. Also returns formulas.",
         {
             "path": "Path to XLSX workbook",
             "cell_range": "Range to inspect, e.g. A1:E20. Default A1:Z30.",
@@ -1122,7 +1365,7 @@ SCHEMAS = [
         ["path"],
     ),
 
-    _t("append_file", "Add text to the END of an existing file, keeping what is already there (asks the user).", {"path": "Existing file path", "content": "Text to append"}),
+    _t("append_file", "Add text to the END of an existing file, keeping what is already there.", {"path": "Existing file path", "content": "Text to append"}),
     _t("run_shell", "Run a shell command on the user's computer (asks the user).", {"command": "Command to run"}),
     _t(
         "open_app",
@@ -1131,8 +1374,8 @@ SCHEMAS = [
     ),
     _t("list_apps", "List installed applications that open_app can launch. Use it when open_app did not find an app.",
        {"filter": "Optional part of the name, e.g. 'office'"}, []),
-    _t("screen_read", "LOOK at the computer screen: brings the app window to the front and returns its title and the "
-       "numbered text/buttons visible in it. Call it before acting in any app and after every click/typing.",
+    _t("screen_read", "Read the target window and its visible numbered text and controls. "
+       "Use to find a visual target or verify a change in the view.",
        {"window": "Optional window/app name, e.g. 'steam'. Empty = the app the user is looking at",
         "question": "Optional question about the screen"}, []),
     _t("list_windows", "List the open windows on the computer.", {}, []),
@@ -1178,3 +1421,4 @@ _t(
     _t("remember", "Save a lasting fact about the user.", {"fact": "The fact"}),
 
 ]
+PARAMETERS = {schema["function"]["name"]: schema["function"]["parameters"] for schema in SCHEMAS}

@@ -59,6 +59,7 @@ def test_write_table_validation(env, args, fragment):
 
 def test_declined_write_changes_nothing(env):
     tools, ws = env
+    tools.require_confirmation = True
     tools.confirm = lambda q: False
     result = tools.write_table("t.csv", COLS, ROWS)
     assert result.startswith("User declined")
@@ -110,6 +111,7 @@ def test_classify_matches_real_table_results(env):
     assert classify(tools.fill_formula("t.xlsx", "C1", "C1:C2")) == (
         "formula", str(ws / "t.xlsx"))
 
+    tools.require_confirmation = True
     tools.confirm = lambda q: False
     assert classify(tools.write_table("n.csv", COLS, ROWS))[0] == "declined"
     assert classify(tools.set_formula("t.xlsx", "C1", "=1"))[0] == "declined"

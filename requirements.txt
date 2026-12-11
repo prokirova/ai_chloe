@@ -4,3 +4,4 @@ python-telegram-bot>=21.0
 openai>=1.0.0
 pandas>=2.2.0
 openpyxl>=3.1.5
+tzdata; sys_platform == "win32"

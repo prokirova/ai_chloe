@@ -95,7 +95,7 @@ def test_declined_save_is_not_nagged_again(env):
         reply("Не сохранил, вы отказали."),
     )
 
-    answer = env.agent.run(TASK, env.session, confirm=lambda q: False)
+    answer = env.agent.run(TASK + " Сначала попроси подтверждение.", env.session, confirm=lambda q: False)
 
     assert "Запись отменена" in answer
     assert len(env.seen) == 2          # no extra nudge round after an explicit refusal

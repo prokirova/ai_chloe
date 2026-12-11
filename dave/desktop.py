@@ -955,6 +955,19 @@ class Desktop:
         self.target = window
         return window
 
+    def _keyboard_window(self, name):
+        selected = self._activate(name)
+        if IS_MAC:
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(selected.pid)
+            for _ in range(10):
+                front = next((win for win in _mac_windows() if win.pid == selected.pid), None)
+                if app is not None and app.isActive() and front and front.hwnd == selected.hwnd:
+                    return selected
+                time.sleep(0.05)
+        elif user32.GetForegroundWindow() == selected.hwnd:
+            return selected
+        raise LookupError(f"Could not confirm keyboard focus in '{selected.title}'. No keys sent.")
+
     def list_windows(self):
         _need()
 
@@ -1056,6 +1069,7 @@ class Desktop:
         button="left",
         double="false",
         confirm=lambda question: False,
+        require_confirmation=False,
     ):
         pyautogui = _need()
 
@@ -1118,7 +1132,7 @@ class Desktop:
 
             x, y, label = hit
 
-        if RISKY.search(label):
+        if require_confirmation or RISKY.search(label):
             if not confirm(f"Click '{label}' in '{window.title}'?"):
                 return "User declined."
 
@@ -1157,7 +1171,10 @@ class Desktop:
         if text is None or text == "":
             return "Error: type_text needs 'text'."
 
-        selected = self._activate(window)
+        try:
+            selected = self._keyboard_window(window)
+        except LookupError as exc:
+            return f"Error: {exc}"
 
         try:
             old_clipboard = pyperclip.paste()
@@ -1190,8 +1207,8 @@ class Desktop:
 
         suffix = " and pressed Enter." if should_enter else "."
         return (
-            f"Typed {len(str(text))} characters into "
-            f"'{selected.title}'{suffix}"
+            f"Sent paste shortcut for {len(str(text))} characters to "
+            f"'{selected.title}'{suffix} Read the screen to verify the text."
         )
 
     def press_keys(self, keys, window=""):
@@ -1242,19 +1259,10 @@ class Desktop:
 
             parsed.append(parts)
 
-        selected = self._activate(window)
-
-        if IS_MAC:
-            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(selected.pid)
-            for _ in range(10):
-                front = next((win for win in _mac_windows() if win.pid == selected.pid), None)
-                if app is not None and app.isActive() and front and front.hwnd == selected.hwnd:
-                    break
-                time.sleep(0.05)
-            else:
-                return f"Error: could not confirm keyboard focus in '{selected.title}'. No keys sent."
-        elif user32.GetForegroundWindow() != selected.hwnd:
-            return f"Error: could not confirm keyboard focus in '{selected.title}'. No keys sent."
+        try:
+            selected = self._keyboard_window(window)
+        except LookupError as exc:
+            return f"Error: {exc}"
 
         for parts in parsed:
             if len(parts) > 1:

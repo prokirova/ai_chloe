@@ -1,5 +1,7 @@
 import os
 import pathlib
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -26,6 +28,14 @@ BASE_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "2048"))  # max tokens in one a
 NUM_PREDICT = BASE_PREDICT * 2 if THINK else BASE_PREDICT  # effective default answer budget
 MAX_TOOL_CHARS = int(os.getenv("DAVE_TOOL_CHARS", "8000"))  # a tool result longer than this is cut before the model sees it
 MAX_STEPS = 8
+DAVE_TIMEZONE = os.getenv("DAVE_TIMEZONE", "Europe/Moscow")
+WEB_BLOCKED_DOMAINS = ("ua", "укр", "ua.tribuna.com", "ukr.net", "ukrinform.net", *(
+    domain.strip() for domain in os.getenv("DAVE_BLOCKED_WEB_DOMAINS", "").split(",") if domain.strip()
+))
+
+
+def local_now():
+    return datetime.now(ZoneInfo(DAVE_TIMEZONE))
 
 # Paths the agent may never read or write
 BLOCKED = [".ssh", ".aws", ".gnupg", "Library/Keychains", ".dave/browser-profile", ".env"]

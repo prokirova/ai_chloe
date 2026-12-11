@@ -25,6 +25,29 @@ def test_normalize_url(raw, expected):
     assert normalize_url(raw) == expected
 
 
+def test_blocked_sites_are_filtered_before_search_or_navigation(monkeypatch):
+    import ddgs
+
+    class Search:
+        def __init__(self, **kwargs):
+            pass
+
+        def text(self, *args, **kwargs):
+            return [
+                {"href": "https://ua.tribuna.com/football/", "title": "Blocked", "body": "Do not return"},
+                {"href": "https://example.org/", "title": "Allowed", "body": "Return"},
+            ]
+
+    monkeypatch.setattr(ddgs, "DDGS", Search)
+    tools = Tools()
+    monkeypatch.setattr(tools.browser, "_ensure", lambda: pytest.fail("Blocked URL launched browser"))
+    assert "example.org" in tools.web_search("schedule")
+    assert "ua.tribuna.com" not in tools.web_search("schedule")
+    for url in ("https://news.example.ua./", "https://ua.tribuna.com/", "https://site.укр/"):
+        assert "blocked" in tools.fetch_url(url)
+        assert "blocked" in tools.browser_open(url)
+
+
 class _Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = b"<html><body><h1>asyncio</h1><p>asyncio is a library to write concurrent code.</p></body></html>"
@@ -48,6 +71,24 @@ def test_fetch_url_accepts_a_markdown_link(monkeypatch):
         server.shutdown()
 
     assert "asyncio is a library to write concurrent code" in text
+
+
+def test_fetch_url_does_not_follow_redirect_to_blocked_site(monkeypatch):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+
+    class Redirect(_Page):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "https://ua.tribuna.com/")
+            self.end_headers()
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Redirect) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with pytest.raises(PermissionError, match="blocked"):
+                Tools().fetch_url(f"http://127.0.0.1:{server.server_port}/")
+        finally:
+            server.shutdown()
 
 
 PAGE_WITH_LINKS = """<html><body>

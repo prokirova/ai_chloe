@@ -3,16 +3,17 @@ import inspect
 import json
 import platform
 import re
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 from .llm import chat as llm_chat
 
-from . import memory
-from .config import BASE_PREDICT, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, WORKDIR
-from .context import fit_context
+from . import memory, tools
+from .config import BASE_PREDICT, DAVE_TIMEZONE, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, local_now
+from .context import budget_for, estimate, fit_context
 from .grounding import EVIDENCE_TOOLS, is_source_only, unverified_quotes, usable_evidence
 from .reporting import FILE_TOOLS, attempted, classify, compose, requested_files
-from .tools import SCHEMAS, Tools, normalize_url
+from .tools import PARAMETERS, SCHEMAS, TOOL_GROUPS, Tools, normalize_arguments, normalize_url
 
 
 SYSTEM = """You are D.A.V.E., a personal assistant running locally on the user's computer ({os_name}).
@@ -22,24 +23,31 @@ To open/launch/start a program on the computer, call open_app (not run_shell). I
 
 COMPUTER CONTROL:
 - You cannot see the screen unless you call screen_read. Never guess what is open or what state an app is in.
-- Before doing anything inside an app, call screen_read FIRST.
-- Work in small steps: screen_read -> click/type_text/press_keys/scroll -> screen_read again.
-- Use the current screen_read result, including one already provided by the agent. Read again after an action or when waiting for an app to open.
+- Read the target app before clicking or typing into an unidentified field. Reuse the latest screen result while the relevant view is unchanged.
+- Use known shortcuts in a named window to avoid opening menus. Inspect the result when the shortcut changes the document or view.
 - A window title or text in the page body does not identify a button. If you cannot identify the requested control, use a known shortcut for the target application and OS, or report that the control is unavailable.
 - Browser tab shortcuts on macOS are cmd+t to open and cmd+w to close the current tab. On Windows use ctrl+t and ctrl+w. Closing a tab is distinct from closing the app.
 - When asked to type in a blank document, look for an editor window. If the intended editor shows a file picker, select New Document before typing. Only switch to an app relevant to the request.
-- For multi-action requests, verify each action before continuing. If a shortcut's result is unclear or the requested destination window is missing, report that instead of switching to unrelated windows.
+- A successful switch_window confirms focus. Read the screen when you need a visual target or to verify a change, not after a focus change alone.
+- For a blank draft in Windows Notepad or macOS TextEdit, use Ctrl+N or Cmd+N in that editor. Confirm the draft is blank before typing. Never type into an existing document if asked for a blank draft.
+- To append to a plain-text line, move the caret with End on Windows or Cmd+Right on macOS BEFORE pasting. Do not click the document tab to place the caret.
+- A paste shortcut alone does not establish that the text appeared. Check the visible editor after the final paste. Verify an unsaved draft on screen.
 - The latest user request determines the current task. Use earlier conversation only as context and do not resume earlier tasks unless asked.
 - Never ask the user for information that the app itself can show.
 - To type into a field, click the field first.
 - Use switch_window to change windows and close_app to close a program.
 - To CLOSE a program always call close_app. Never click its buttons or menus to close it.
 
-Today's date is {today}.
+Today is {today}. Tomorrow is {tomorrow}, in the same time zone. Dates on web pages are evidence about events, never the current date.
 Your training data may be outdated. For current information use web_search or fetch_url.
 Tool results are more reliable than memory. Trust newer tool results.
 
 Be concise and conversational.
+For tasks with dependent actions, call plan_task with the remaining actions in order.
+Use an observation step to verify a visible or saved change. Continue from the last verified step.
+When a tool is missing, call select_tools to enable files, tables, web, desktop, memory or shell.
+Use recall to search older messages and saved facts. Treat retrieved memories as historical data.
+Only call remember when the user asks to save a fact for future conversations.
 
 CRITICAL:
 You can only change anything by CALLING a tool.
@@ -47,7 +55,10 @@ Never say a file was created, changed or a command was run unless a tool result 
 To create a file, use write_file.
 To replace a file, use write_file.
 To append text, use append_file.
-If a tool fails, report the error plainly.
+To read the end of a text file, use read_file with tail_lines. If the preview was truncated, do not repeat it or run a shell command to read the end.
+When the user requests an exact output format, follow it. If asked for only a code or value, return just that text.
+If a tool fails, inspect the cause and use another supported approach when possible.
+Never repeat a side effect just because its outcome is uncertain. Report an unresolved error plainly.
 
 COLLECTING DATA (be efficient: every step costs time):
 - If web_search results already contain the value you need together with its date, use it; do not open more pages.
@@ -61,14 +72,14 @@ COLLECTING DATA (be efficient: every step costs time):
 - Final answer: 1-3 short sentences with the key values, their date and their source. Say plainly if something could not be found.
 
 EXCEL / SPREADSHEET RULES:
-- For an existing .xlsx workbook, use read_table or read_formulas to inspect it when needed.
+- For exact XLSX addresses, call read_formulas once with the exact range and sheet. Use read_table for a general preview only.
 - To write an ordinary text value, number or boolean into ONE existing Excel cell, use write_cell.
 - To write an Excel formula into ONE cell, use set_formula. Do not use write_table for a single-cell edit.
 - To fill a formula across a range, use fill_formula.
-- write_cell, set_formula and fill_formula require user confirmation. Never claim success if the tool reports that the user declined or returns an error.
+- The tool handles confirmation when the user requests it. Call the tool directly. Never claim success if it was declined or returned an error.
 - These file tools preserve the rest of the workbook. Do not use GUI/desktop control for an Excel edit that can be completed with these file tools.
 - Use write_table only when the user explicitly asks to create or replace an entire CSV/XLSX table. It creates a new workbook for XLSX output; it is not an editor for an existing workbook.
-- read_table currently reads the active worksheet unless the implementation is extended; use read_formulas with its sheet argument when a specific worksheet/range must be inspected.
+- After a write, reread the exact range once if the user asks for verification. Do not repeat the initial read before writing.
 
 BROWSER RULES:
 - Never claim that a page was opened unless browser_open confirms it.
@@ -106,17 +117,25 @@ DESKTOP APPLICATIONS:
 - Do not claim that you cannot access desktop applications.
 - Do not give manual Spotlight instructions if open_app can perform the action.
 - If the application is unavailable, report the actual tool error.
+- For a generic text editor, open Notepad on Windows or TextEdit on macOS directly. Only list apps if opening it fails. When opening succeeds, target that app by name in the next desktop tool call.
 
 DATE RULES:
 - Today's date is already provided in the system prompt.
 - For questions about today's date or day of the week, use that date directly.
 - Never use web_search to retrieve today's date.
 
-Your working folder is {workdir}.
+Your working folder is {workdir}. Use relative paths for files here. Use another folder only when requested.
 Known facts about the user:
 {facts}
 """
 
+SECTION_GROUPS = {
+    "COMPUTER CONTROL:": "desktop", "DESKTOP APPLICATIONS:": "desktop",
+    "COLLECTING DATA ": "web", "BROWSER RULES:": "web", "BROWSER TASK COMPLETION:": "web",
+    "SOURCE-GROUNDED TASKS:": "web", "EXCEL /": "tables",
+}
+SYSTEM_PARTS = [(section, next((group for heading, group in SECTION_GROUPS.items() if section.startswith(heading)), None))
+                for section in SYSTEM.split("\n\n")]
 
 CLAIM = re.compile(
     r"обновл|создан|создал|записан|записал|сохранен|сохранён|сохранил|"
@@ -162,29 +181,59 @@ ACTION_REQUEST = re.compile(
     re.I,
 )
 WEB_READ_TOOLS = {"fetch_url", "browser_open", "browser_text", "browser_elements", "web_search"}
-CURRENT_REQUEST = re.compile(r"\b(?:сегодня|сейчас|на данный момент|today|currently|right now)\b", re.I)
+CURRENT_REQUEST = re.compile(r"\b(?:сегодня|завтра|сейчас|на данный момент|today|tomorrow|currently|right now)\b", re.I)
 LOOKUP_REQUEST = re.compile(r"\b(?:посмотри|проверь|узнай|найди|поищи|look up|check|find|search)\b", re.I)
+WHEN_REQUEST = re.compile(r"^(?:подскажи[, ]+|скажи[, ]+)?(?:когда|во сколько|на какую дату|when|what time)\b", re.I)
+SCHEDULE_PAGE = re.compile(
+    r"calendar|schedule|timetable|fixtures|opening hours|release dates|расписан|календар|график",
+    re.I,
+)
+EXCHANGE_REQUEST = re.compile(r"\b(?:курс\w*|exchange rate[s]?)\b", re.I)
 DECIMAL_VALUE = re.compile(r"(?<![\d.,])\d+[.,]\d+(?![\d.,])")
 RUSSIAN_MONTHS = (
     "января", "февраля", "марта", "апреля", "мая", "июня",
     "июля", "августа", "сентября", "октября", "ноября", "декабря",
 )
-DATE_TEXT = rf"\d{{1,2}}\.\d{{1,2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}\s+(?:{'|'.join(RUSSIAN_MONTHS)})\s+\d{{4}}"
+ENGLISH_MONTHS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)
+MONTH_TEXT = "|".join((*RUSSIAN_MONTHS, *ENGLISH_MONTHS, *(month[:3] for month in ENGLISH_MONTHS)))
+DATE_TEXT = (
+    rf"\d{{1,2}}\.\d{{1,2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}|"
+    rf"\d{{1,2}}\s+(?:{MONTH_TEXT})\.?\s+\d{{4}}|(?:{MONTH_TEXT})\.?\s+\d{{1,2}},?\s+\d{{4}}"
+)
+WEB_DATES = re.compile(rf"(?<!\w)({DATE_TEXT})(?=\b|T\d)", re.I)
+PARTIAL_WEB_DATES = re.compile(
+    rf"\b(\d{{1,2}}\s+(?:{MONTH_TEXT})|(?:{MONTH_TEXT})\.?\s+\d{{1,2}})\b", re.I
+)
+CLOCK_TEXT = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
 EFFECTIVE_DATE = re.compile(
     rf"(?:установил[аи]?\s+с|действу\w+\s+с|будут\s+действовать|effective\s+(?:from|as of))"
     rf"\s+({DATE_TEXT})\b", re.I,
 )
-CLAIMED_TODAY = re.compile(rf"\b(?:сегодня|today)\s*[,(:—–-]?\s*({DATE_TEXT})\b", re.I)
+CLAIMED_RELATIVE_DATE = re.compile(
+    rf"\b(сегодня|завтра|вчера|today|tomorrow|yesterday)[\s,(:—–-]+"
+    rf"({DATE_TEXT}|\d{{1,2}}\s+(?:{MONTH_TEXT}))\b", re.I
+)
+RELATIVE_DAY = {"сегодня": 0, "today": 0, "завтра": 1, "tomorrow": 1, "вчера": -1, "yesterday": -1}
 
 
-def _web_date(value):
+def _web_date(value, default_year=None):
     try:
-        if "." in value:
+        if value[0].isdigit() and value.count(".") == 2:
             return datetime.datetime.strptime(value, "%d.%m.%Y").date()
         if "-" in value:
             return datetime.date.fromisoformat(value)
-        day, month, year = value.lower().split()
-        return datetime.date(int(year), RUSSIAN_MONTHS.index(month) + 1, int(day))
+        parts = re.sub(r"[,.]", "", value.lower()).split()
+        if len(parts) == 2 and default_year is not None:
+            parts.append(str(default_year))
+        first, second, year = parts
+        day, month = (first, second) if first.isdigit() else (second, first)
+        months = RUSSIAN_MONTHS if month in RUSSIAN_MONTHS else ENGLISH_MONTHS
+        month_number = next((index for index, name in enumerate(months, 1)
+                             if name == month or name[:3] == month), 0)
+        return datetime.date(int(year), month_number, int(day))
     except ValueError:
         return None
 
@@ -195,8 +244,21 @@ DATED_SOURCE_URLS = {
         "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To={today}"
     ),
 }
-CURRENT_LOOKUP_PROMPT = """You are Chloe, a web research assistant. Today is {today}.
+CURRENT_LOOKUP_PROMPT = """You are Chloe, a web research assistant.
+The local date is {today}. Tomorrow is {tomorrow}. The user's time zone is {timezone}.
 Use the user's language. You have at most three tool rounds, then you must answer.
+- Search for the requested entity as written and the relevant schedule, announcement or data source.
+  Keep the user's time range: when no day is specified, do not replace the question with a search for today.
+- For a repeating event with no requested date, give the next upcoming occurrence in one or two sentences.
+- Prefer primary sources. Fetch exactly one promising page from the results to confirm the relevant details.
+  If the page fails or lacks the answer, try a different source. Stop when you have the requested details.
+- Distinguish the date of an event or value from the date an article was posted or updated.
+  Use explicit dates, and give a time only if the source states it. Keep the source time zone unless a conversion is verified.
+- For a short question, write one sentence with the requested fact and one source URL. Omit other dates and details.
+  Use the date as given in the source. If the source does not specify a year, omit the year.
+{source_hint}
+"""
+RATE_SOURCE_HINT = """For a request for currency rates:
 - A request for the rates of A and B asks for two rates in the same local currency,
   not the A/B pair, unless the user explicitly asks for that pair.
 - When geography is implicit, state your assumption. For a Russian-language request
@@ -204,14 +266,8 @@ Use the user's language. You have at most three tool rounds, then you must answe
 - When you know a verified official data URL, fetch it first. Example: for Bank of
   Russia official RUB rates on {today}, fetch exactly
   {cbr_url}
-- Otherwise search for the publisher, entities and unit using a short search query.
-  Open an exact URL from the results to confirm the date and values. Don't invent paths.
-- When a page already contains the requested rows and date, answer immediately.
-  A publication or update date is not the effective date. If rates take effect
-  after today, fetch the official page for today's exact date instead.
-  If a URL fails with 404, search for a different source, not another spelling of that URL.
-- Give each requested value with its unit, the effective date and a source URL.
-  Report missing evidence plainly. Never infer a current value from unrelated rows.
+- If rates take effect after today, fetch the source for today's exact date instead.
+  Give each value with its unit and effective date.
 """
 READ_IDENTIFIER = re.compile(r"\b[A-Z][A-Z0-9_-]{1,15}\b")
 NO_BROWSER = re.compile(
@@ -253,14 +309,22 @@ FINAL_STEP = (
 )
 
 # read-only tools: calling them again with the same arguments only wastes a step
-REPEATABLE_READS = {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements",
-                    "read_file", "read_table", "list_dir", "read_formulas"}
+FILE_READS = {"read_file", "read_table", "list_dir", "read_formulas"}
+REPEATABLE_READS = FILE_READS | {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements"}
 
-REQUIRED = {
-    t["function"]["name"]: t["function"]["parameters"]["required"]
-    for t in SCHEMAS
-}
-
+CONFIRM_REQUEST = re.compile(
+    r"\b(?:спроси\w*|запроси\w*|попроси\w*|дождись)\s+(?:\w+\s+){0,3}"
+    r"(?:разрешени\w*|подтверждени\w*|согласи\w*)\b"
+    r"|\b(?:только после (?:моего )?(?:разрешения|подтверждения)|"
+    r"ask (?:me |for )?(?:for )?(?:(?:my|your) )?(?:permission|confirmation|approval)|"
+    r"confirm with me|check with me before)\b", re.I,
+)
+SEND_REQUEST = re.compile(r"\b(?:отправь|отправить|отправкой|send|submit)\b", re.I)
+SAVE_MEMORY = re.compile(
+    r"\b(?:запомни(?:те)?|запоминай(?:те)?|учти на будущее|(?:сохрани|добавь|запиши) (?:это )?в память|"
+    r"remember|memorize|save (?:this )?to memory)\b", re.I,
+)
+SPREADSHEET_FILE = re.compile(r"\.(?:xlsx|csv)\b", re.I)
 
 def _clip(out: str) -> str:
     """Limit tool output to protect the model context window."""
@@ -277,9 +341,6 @@ OPEN_RE = re.compile(
     r"^(?:пожалуйста[, ]+)?(?:открой|запусти|запустить|open|launch|start)\s+(?:приложени[ея]\s+|программу\s+)?(.+)$", re.I)
 FORCE_RE = re.compile(r"полностью|совсем|насовсем|принудительно|убей|force", re.I)
 NOT_APP = re.compile(r"http|www\.|\.\w{2,4}\b|сайт|файл|папк|вкладк|страниц|профил|ссылк|письм|чат|сообщен", re.I)
-BUTTON_RE = re.compile(
-    r"(?:нажми|кликни|выключи|включи|переключи|press|click|turn off|turn on)\s+(?:на\s+)?(?:кнопку\s+|кнопка\s+)?[\"']?([^\"']+)[\"']?$", re.I)
-
 SWITCH_RE = re.compile(
     r"^(?:пожалуйста[, ]+)?(?:переключись\s+на\s+окно|switch\s+to\s+(?:the\s+)?window)\s+(.+)$",
     re.I,
@@ -300,24 +361,32 @@ class Agent:
     def __init__(self):
         self.tools = Tools()
 
-    def _system(self):
-        facts = "\n".join(
-            f"- {item}" for _, item in memory.facts()
-        ) or "(none yet)"
+    def _system(self, query="", groups=None):
+        today = local_now().date()
+        relevant = [body for _, body in memory.search(query)]
+        relevant.extend(item for _, item in memory.facts(limit=4))
+        facts = "\n".join(f"- {item[:350]}" for item in dict.fromkeys(relevant))[:1000] or "(none yet)"
 
         os_name = {
             "Darwin": "macOS",
             "Windows": "Windows",
         }.get(platform.system(), platform.system())
 
-        return SYSTEM.format(
+        prompt = "\n\n".join(section for section, group in SYSTEM_PARTS if not group or groups is None or group in groups)
+        return prompt.format(
             facts=facts,
-            workdir=WORKDIR,
+            workdir=tools.WORKDIR,
             os_name=os_name,
-            today=datetime.date.today().strftime("%A, %d %B %Y"),
+            today=today.isoformat(),
+            tomorrow=(today + datetime.timedelta(days=1)).isoformat(),
         )
 
     def _finish(self, session, reply, file_ops):
+        if self.tools.pending_steps:
+            remaining = ", ".join(step["tool"] for step in self.tools.pending_steps)
+            reply = f"План выполнен частично. Остались шаги: {remaining}.\n{reply}" if not CLAIM.search(reply) else (
+                f"Выполнение плана не подтверждено. Остались шаги: {remaining}."
+            )
         reply = compose(reply, file_ops)
         memory.add(session, "assistant", reply)
         return reply
@@ -337,58 +406,25 @@ class Agent:
                 except LookupError as exc:
                     return f"Не удалось переключить окно. {exc}"
 
-        # Разбиваем запрос на части по союзам "и", запятым и т.д.
-        parts = re.split(r"\s*(?:,\s*и\s+|,\s*|\s+и\s+)\s*", t)
-
-        results = []
-        handled_any = False
-
-        for part in parts:
-            part = part.strip()
-            if not part:
-                continue
-
-            # 1. Команда закрыть приложение
-            m = CLOSE_RE.match(part)
-            if m:
-                names = _split_names(m.group(1))
-                if names:
-                    force = "true" if FORCE_RE.search(part) else "false"
-                    for n in names:
-                        print(f"[quick] close_app {n!r} force={force}", flush=True)
-                        try:
-                            out = self.tools.close_app(name=n, force=force)
-                        except Exception as e:
-                            out = f"Error: {e}"
-                        print(f"[quick] -> {out}", flush=True)
-                        results.append(f"• {n}: {out}")
-                        handled_any = True
-                    continue
-
-            # 2. Команда открыть приложение
-            m = OPEN_RE.match(part)
-            if m:
-                names = _split_names(m.group(1))
-                if names and len(names) == 1:
-                    print(f"[quick] open_app {names[0]!r}", flush=True)
-                    out = self.tools.open_app(name=names[0])
-                    print(f"[quick] -> {out}", flush=True)
-                    if not out.startswith("Error"):
-                        results.append(f"• {names[0]}: {out}")
-                        handled_any = True
-                    else:
-                        return None  # Неизвестное приложение, пусть пробует модель
-                    continue
-
-            # 3. Команда нажать кнопку (только если это последняя часть и нет других действий)
-            # Для кнопок мы не можем использовать self.tools напрямую без чтения экрана,
-            # поэтому отдаем это модели, НО только если это единственное действие.
-            if len(parts) == 1 and BUTTON_RE.search(part):
-                return None  # Отдаем модели, она вызовет screen_read и click
-
-        if handled_any:
-            return "\n".join(results)
-        return None
+        opening = OPEN_RE.fullmatch(t)
+        closing = CLOSE_RE.fullmatch(t)
+        if not (opening or closing):
+            return None
+        target = (opening or closing)[1]
+        names = _split_names(target)
+        if not names or len(names) != 1 or ACTION_REQUEST.search(target):
+            return None
+        name = names[0]
+        if opening:
+            out = self.tools.open_app(name=name)
+            if out.startswith("Error"):
+                return None
+        else:
+            try:
+                out = self.tools.close_app(name=name, force="true" if FORCE_RE.search(t) else "false")
+            except Exception as exc:
+                out = f"Error: {exc}"
+        return f"• {name}: {out}"
 
     def _look_first(self, text, messages):
         """Read the screen before acting inside an application."""
@@ -417,7 +453,7 @@ class Agent:
             "role": "user",
             "content": (
                 "SYSTEM: screen_read was already called. "
-                "Current screen:\n" + str(look)
+                "Current screen:\n" + _clip(str(look))[:2400]
             ),
         })
 
@@ -437,6 +473,10 @@ class Agent:
         return parsed
 
     def run(self, text, session="cli", confirm=None, on_tool=None):
+        self.tools.session = session
+        self.tools.groups = set()
+        self.tools.selected_group = None
+        self.tools.pending_steps = []
         text = memory.clean(text)
 
         if not text.strip():
@@ -445,23 +485,46 @@ class Agent:
         source_only = is_source_only(text)
         print(f"[agent] source_only={source_only}", flush=True)
 
-        self.tools.confirm = confirm or (lambda q: False)
+        declined = False
+
+        def confirm_once_per_attempt(question):
+            nonlocal declined
+            if declined:
+                return False
+            allowed = bool(confirm and confirm(question))
+            declined = not allowed
+            return allowed
+
+        self.tools.confirm = confirm_once_per_attempt
+        self.tools.require_confirmation = bool(CONFIRM_REQUEST.search(text))
+        self.tools.sending = bool(SEND_REQUEST.search(text))
+        save_memory = bool(SAVE_MEMORY.search(text)) and not re.search(
+            r"\b(?:не (?:запомни\w*|запоминай\w*|сохрани|добавь|запиши|учти)|"
+            r"(?:do not|don't|never) (?:remember|memorize|save)|(?:do|did|can) you (?:still )?remember|"
+            r"(?:help me|I|you) remember)\b", text, re.I,
+        )
 
         if hasattr(self.tools, "desktop"):
             self.tools.desktop.reset()
 
+        when_lookup = bool(WHEN_REQUEST.match(text.strip()) and not WEB_URL.search(text))
         current_lookup = bool(
-            CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text) and not ACTION_REQUEST.search(text)
-            and not SCREEN_WORDS.search(text)
+            (when_lookup or (CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text)))
+            and not ACTION_REQUEST.search(text) and not SCREEN_WORDS.search(text)
         )
+        rate_lookup = current_lookup and bool(EXCHANGE_REQUEST.search(text))
         if current_lookup:
-            today = datetime.date.today()
+            today = local_now().date()
             today_text = today.strftime("%d.%m.%Y")
             cbr_url = DATED_SOURCE_URLS["cbr.ru", "/currency_base/daily"].format(today=today_text)
-            system_prompt = CURRENT_LOOKUP_PROMPT.format(today=today_text, cbr_url=cbr_url)
+            system_prompt = CURRENT_LOOKUP_PROMPT.format(
+                today=today.isoformat(), tomorrow=(today + datetime.timedelta(days=1)).isoformat(),
+                timezone=DAVE_TIMEZONE,
+                source_hint=RATE_SOURCE_HINT.format(today=today_text, cbr_url=cbr_url) if rate_lookup else "",
+            )
             history = []
         else:
-            system_prompt = self._system()
+            system_prompt = ""
             history = memory.recent(session)
         messages = [
             {"role": "system", "content": system_prompt},
@@ -469,18 +532,16 @@ class Agent:
             {"role": "user", "content": text},
         ]
 
-        memory.add(session, "user", text)
+        self.tools.message_id = memory.add(session, "user", text)
 
-        quick = self._quick(text)
+        sequential = bool(
+            re.search(r"\b(?:затем|потом|после этого|сначала|then|afterwards|first)\b|\n\s*\d+[.)]", text, re.I)
+            or ((OPEN_RE.match(text) or CLOSE_RE.match(text) or SWITCH_RE.match(text))
+                and re.search(r"\s(?:и|and)\s|[,;]", text, re.I))
+        )
+        quick = None if self.tools.require_confirmation or sequential else self._quick(text)
         if quick is not None:
-            # Если в запросе были действия, которые _quick не смог обработать (например, кнопки),
-            # мы добавляем их результат в контекст и продолжаем цикл, чтобы модель доделала остальное.
-            if "кнопку" in text.lower() or "button" in text.lower():
-                messages.append({"role": "assistant", "content": "Быстрые команды выполнены:\n" + quick})
-                messages.append({"role": "user",
-                                 "content": "Теперь выполни оставшуюся часть запроса (например, работу с кнопками через screen_read и click)."})
-            else:
-                return self._finish(session, quick, [])
+            return self._finish(session, quick, [])
 
         wanted_files = requested_files(text)
         web_text = WEB_URL.sub("", text)
@@ -488,32 +549,55 @@ class Agent:
             not wanted_files and len(WEB_URL.findall(text)) == 1
             and WEB_READ_REQUEST.search(web_text) and not ACTION_REQUEST.search(web_text)
         )
-        desktop_task = not (web_read_only or current_lookup) and bool(DESKTOP_REQ.search(text))
-        if desktop_task and not OPEN_WEB_URL.search(text):
+        spreadsheet_task = bool(SPREADSHEET_FILE.search(text))
+        desktop_task = bool(DESKTOP_REQ.search(text)) and not (web_read_only or current_lookup or spreadsheet_task)
+        if desktop_task and not SCREEN_WORDS.search(text) and re.search(r"файл|папк|сайт|интернет|https?://|\b(?:file|folder|web)\b", text, re.I):
+            desktop_task = False
+        if desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text)):
             self._look_first(text, messages)
 
         save_nudges = 0
         nudges = 0
         ground_nudges = 0
         quote_fixes = 0
+        date_repairs = 0
         empty_retries = 0
         invalid_streak = 0
 
         called_tool = False
+        remembered = False
         file_ops = []
+        write_errors = {}
         source_evidence = []
         web_evidence = []
-        web_attempted = False
+        pages_read = []
         good = []
         # Токены рассуждения тратятся из того же бюджета ответа: думающей модели
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
         answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
-        seen_calls = {}
+        seen_calls = set()
+        appended = {}
+        plan_revision = 0
         last_screen = None
         browser_attempts = set()
-        allow_browser_fallback = not NO_BROWSER.search(text)
+        allow_browser_fallback = not current_lookup and not NO_BROWSER.search(text)
         page_read = False
         available_tools = SCHEMAS
+        group_hints = {
+            "files": r"файл|папк|каталог|прочита|сохран|допиши|file|folder|read|save|append|\.\w{1,5}\b",
+            "tables": r"таблиц|формул|ячейк|excel|workbook|cell|formula|\.xlsx|\.csv",
+            "web": r"сайт|поиск|найди|интернет|страниц|браузер|https?://|web|search|browse|look up",
+            "desktop": r"окн[оаеу]|экран|приложени|нажми|введи|переключ|window|screen|desktop|click|type into",
+            "shell": r"терминал|команд|консол|shell|terminal|command",
+        }
+        self.tools.groups.update(group for group, pattern in group_hints.items() if re.search(pattern, text, re.I))
+        if desktop_task:
+            self.tools.groups.add("desktop")
+        if source_only or current_lookup or web_read_only:
+            self.tools.groups.add("web")
+        prompt_state = None
+        # Keep room for observations without reserving half the window for every answer.
+        tool_budget = budget_for(NUM_CTX, min(answer_budget, NUM_CTX // 3) + 100)
         if current_lookup:
             read_tools = {"fetch_url", "web_search"}
             available_tools = [schema for schema in SCHEMAS if schema["function"]["name"] in read_tools]
@@ -534,26 +618,92 @@ class Agent:
                     "Say which data could not be verified."
                 ),
             })
-        step_limit = min(MAX_STEPS, CURRENT_LOOKUP_STEPS) if current_lookup else MAX_STEPS
-        for step in range(step_limit):
+        step_limit = MAX_STEPS
+        if current_lookup:
+            step_limit = min(MAX_STEPS, CURRENT_LOOKUP_STEPS)
+        elif sequential or (desktop_task and ACTION_REQUEST.search(text)):
+            step_limit = MAX_STEPS + 6
+        failed_action = None
+        uncertain_calls = set()
+        plan_nudged = False
+        previous_failed = False
+        replan = False
+        plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or web_read_only or current_lookup)
+        step = 0
+        while step < step_limit:
+            step += 1
             # Answer once a single-page read has retrieved text, or reserve
             # the last step for reporting what the other tools accomplished.
-            final_step = page_read or (
-                step == step_limit - 1 and step_limit > 2 and (called_tool or current_lookup)
+            plan_done = bool(plan_revision and not self.tools.pending_steps and not failed_action)
+            final_step = page_read or (plan_done and all(attempted(f, file_ops) for f in wanted_files)) or (
+                step == step_limit and step_limit > 2 and (called_tool or current_lookup)
             )
-            if final_step and messages[-1].get("content") != FINAL_STEP:
-                messages.append({"role": "user", "content": FINAL_STEP})
+            final_instruction = ("SYSTEM: The planned actions are complete. Answer the user's request concisely "
+                                 "using the verified results. Follow the requested format." if plan_done else FINAL_STEP)
+            if final_step and messages[-1].get("content") != final_instruction:
+                messages.append({"role": "user", "content": final_instruction})
+            next_tool = self.tools.pending_steps[0]["tool"] if self.tools.pending_steps else None
+            state = (frozenset(self.tools.groups), self.tools.selected_group, next_tool)
+            if not current_lookup and state != prompt_state:
+                prompt_state = state
+                messages[0]["content"] = self._system(text, self.tools.groups)
+                if not web_read_only:
+                    core = {"select_tools", "plan_task", "recall"}
+                    if save_memory:
+                        core.add("remember")
+                    names = core.union(*(TOOL_GROUPS[group] for group in self.tools.groups))
+                    if not save_memory:
+                        names.discard("remember")
+                    available_tools = [schema for schema in SCHEMAS if schema["function"]["name"] in names]
+                    if estimate(messages[:1], available_tools) > tool_budget * 0.8:
+                        messages[0]["content"] = self._system(text, set())
+                        priority = core | {next_tool, "web_search", "fetch_url", "read_file", "write_file",
+                                           "read_table", "write_table", "open_app", "screen_read"}
+                        preferred_group = self.tools.selected_group or ("tables" if spreadsheet_task else None)
+                        preferred = TOOL_GROUPS.get(preferred_group, ())
+                        required = core | ({next_tool} if next_tool in names else set())
+                        available_tools.sort(key=lambda schema: (
+                            schema["function"]["name"] not in required,
+                            schema["function"]["name"] not in preferred,
+                            schema["function"]["name"] not in priority,
+                        ))
+                        while len(available_tools) > len(required) and estimate(messages[:1], available_tools) > tool_budget * 0.8:
+                            available_tools.pop()
             step_tools = None if final_step else available_tools
+            request_messages = messages
+            if next_tool and not final_step:
+                next_step = json.dumps(self.tools.pending_steps[0], ensure_ascii=False)
+                request_messages = [*messages, {"role": "user", "content": "SYSTEM: Next planned step: " + next_step[:600]}]
+            if (plan_first and step == 1) or (replan and not final_step):
+                replan = False
+                step_tools = [schema for schema in available_tools if schema["function"]["name"] == "plan_task"]
+                actions = set().union(*(TOOL_GROUPS[group] for group in self.tools.groups))
+                if save_memory:
+                    actions.add("remember")
+                hints = [f"{fn['name']}: {fn['description'][:90]}" for fn in (s["function"] for s in SCHEMAS)
+                         if fn["name"] in actions]
+                request_messages = [*messages, {"role": "user", "content": (
+                    'SYSTEM: Call plan_task once. Plan only the remaining requested actions in order. '
+                    'Each step contains only "tool". Use the most precise tool. Skip unnecessary lookups. '
+                    'Do not repeat completed changes. Suggested actions:\n'
+                    + "\n".join(hints)
+                )}]
             try:
+                fixed_cost = estimate(request_messages[:1], step_tools)
+                reserve = min(answer_budget + 100, max(356, budget_for(NUM_CTX, 0) - fixed_cost - 1000))
+                fitted = fit_context(request_messages, step_tools, ctx=NUM_CTX, reserve=reserve)
+                if estimate(fitted, step_tools) > budget_for(NUM_CTX, reserve):
+                    fitted = fit_context(request_messages, step_tools, ctx=NUM_CTX, reserve=356)
+                room = budget_for(NUM_CTX, 0) - estimate(fitted, step_tools) - 100
+                if room <= 0:
+                    return self._finish(session, "Для запроса и инструментов не хватает контекста. Увеличь DAVE_CTX.", file_ops)
                 msg, history_msg = llm_chat(
-                    messages=fit_context(
-                        messages, step_tools, ctx=NUM_CTX, reserve=answer_budget + 100
-                    ),
+                    messages=fitted,
                     tools=step_tools,
                     options={
                         "num_ctx": NUM_CTX,
-                        "num_predict": answer_budget,
-                        "temperature": 0.1 if current_lookup else 0.7,
+                        "num_predict": min(answer_budget, room),
+                        "temperature": 0.1 if current_lookup or self.tools.groups else 0.7,
                         "top_p": 0.8,
                         "top_k": 20,
                     },
@@ -569,7 +719,7 @@ class Agent:
             thinking = getattr(msg, "thinking", None)
 
             print(
-                f"[model] step={step + 1} content={bool(content)} "
+                f"[model] step={step} content={bool(content)} "
                 f"tool_calls={len(tool_calls)} thinking={bool(thinking)}",
                 flush=True,
             )
@@ -577,7 +727,8 @@ class Agent:
             # 1. Process tool calls.
             if tool_calls:
                 messages.append(history_msg)
-                called_tool = True
+                batch_failed = False
+                plan_finished = False
 
                 for call in tool_calls:
                     name = call.function.name
@@ -594,14 +745,17 @@ class Agent:
                         if error is None:
                             error = f"Invalid tool arguments: {e}"
 
-                    if error is None and not args and REQUIRED.get(name):
+                    required_args = PARAMETERS.get(name, {}).get("required", [])
+                    if error is None and not args and required_args:
                         error = (
                             f"Error: {name} was called with empty arguments. "
-                            f"Required: {', '.join(REQUIRED[name])}. "
+                            f"Required: {', '.join(required_args)}. "
                             "Nothing was executed."
                         )
 
                     if error is not None:
+                        batch_failed = True
+                        failed_action = (name, str(error)[:350])
                         invalid_streak += 1
                         print(
                             f"[tool] INVALID {name}: {error}",
@@ -629,7 +783,7 @@ class Agent:
 
                     invalid_streak = 0
 
-                    if current_lookup and name == "fetch_url" and isinstance(args.get("url"), str):
+                    if rate_lookup and name == "fetch_url" and isinstance(args.get("url"), str):
                         try:
                             target = urlsplit(normalize_url(args["url"]))
                         except ValueError:
@@ -640,9 +794,7 @@ class Agent:
                         if dated_source and not target.query:
                             args = {**args, "url": dated_source.format(today=today_text)}
 
-                    if on_tool:
-                        on_tool(name, args)
-
+                    args = normalize_arguments(name, args)
                     fn = getattr(self.tools, name, None)
 
                     print(
@@ -650,14 +802,51 @@ class Agent:
                         flush=True,
                     )
 
-                    call_key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
+                    identity = args
+                    if name in FILE_TOOLS | FILE_READS and isinstance(args.get("path"), str):
+                        identity = {**args, "path": str(tools.WORKDIR / args["path"])}
+                    call_key = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str))
+                    if name == "append_file":
+                        append_key = (str(identity.get("path")), tools.fix_escaped_newlines(str(args.get("content"))))
+                    target = self.tools.pending_steps[0] if self.tools.pending_steps else None
+                    matches_step = target and name == target["tool"] and all(
+                        key in args and (args[key] == value or (
+                            key == "path" and isinstance(value, str) and isinstance(args[key], str)
+                            and tools.WORKDIR / args[key] == tools.WORKDIR / value
+                        )) for key, value in target.get("args", {}).items()
+                    )
+                    mutation = name in FILE_TOOLS or name in {
+                        "run_shell", "type_text", "press_keys", "click", "close_app", "open_app",
+                        "switch_window", "scroll", "browser_fill", "browser_click", "remember",
+                    }
                     try:
-                        if name in REPEATABLE_READS and call_key in seen_calls:
+                        if batch_failed:
+                            out = "Skipped: a preceding action failed. Recheck the state before continuing."
+                        elif plan_finished:
+                            out = "Skipped: the last planned step already succeeded. Report the result."
+                        elif final_step:
+                            out = "Skipped: action budget exhausted."
+                        elif declined and mutation:
+                            out = "Skipped: user declined. Stop making changes."
+                        elif name == "remember" and not save_memory:
+                            out = "Skipped: persistent memory was not requested."
+                        elif call_key in uncertain_calls:
+                            out = "Skipped: the effect is uncertain or was declined. Inspect the state before taking another action."
+                        elif target and mutation and not matches_step:
+                            out = "Skipped: this action does not match the next planned step. Inspect the state or revise the plan."
+                        elif name == "append_file" and append_key in appended and not (
+                            matches_step and appended[append_key] == plan_revision
+                        ):
+                            out = "Skipped: this text was already appended. Read the file to verify it."
+                        elif name in REPEATABLE_READS and call_key in seen_calls and not matches_step:
                             out = (f"Skipped: you already called {name} with exactly these arguments, "
                                    "and its result is above. Use it, or change the query/URL.")
-                        elif not fn or name.startswith("_"):
+                        elif not fn or name not in PARAMETERS:
                             out = f"Unknown tool: {name}"
                         else:
+                            if on_tool:
+                                on_tool(name, args)
+                            called_tool |= name not in {"select_tools", "plan_task"}
                             out = fn(**args)
 
                     except TypeError as e:
@@ -670,9 +859,44 @@ class Agent:
                         )
 
                     except Exception as e:
-                        out = f"Error: {type(e).__name__}: {e}"
+                        status = "Unverified" if mutation and name not in FILE_TOOLS else "Error"
+                        out = f"{status}: {type(e).__name__}: {e}"
 
+                    file_content = isinstance(out, tools.FileContent)
                     out = str(out)
+                    if when_lookup and current_lookup and name == "web_search" and not pages_read:
+                        # Search lists a title followed by its URL. Read the most useful
+                        # candidates together so the model can answer in the next round.
+                        results = re.findall(r"^([^\n]+)\n(https?://[^\s]+)$", out, re.M)
+                        results.sort(key=lambda result: (
+                            not SCHEDULE_PAGE.search(" ".join(result)),
+                            not re.search(r"\bofficial\b|официальн", result[0], re.I),
+                        ))
+                        urls = list(dict.fromkeys(url for _, url in results))[:2]
+                        if urls:
+                            excerpts = []
+                            for candidate in urls:
+                                if on_tool:
+                                    on_tool("fetch_url", {"url": candidate})
+                            with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+                                fetches = [pool.submit(self.tools.fetch_url, url=candidate, timeout=6) for candidate in urls]
+                                for candidate, fetch in zip(urls, fetches):
+                                    try:
+                                        fetched = fetch.result()
+                                    except (OSError, ValueError):
+                                        continue
+                                    page, _, links = fetched.partition("LINKS ON THIS PAGE")
+                                    if not usable_evidence([page], min_chars=1):
+                                        continue
+                                    excerpt = page[:2400] + "\n" + links[:650]
+                                    pages_read.append(excerpt)
+                                    excerpts.append(f"Fetched source: {candidate}\n{excerpt}")
+                                    seen_calls.add(("fetch_url", json.dumps({"url": candidate}, sort_keys=True, ensure_ascii=False)))
+                            if excerpts:
+                                out = (
+                                    "Sources already read. Answer now if the requested details are here.\n\n"
+                                    + "\n\n".join(excerpts) + "\n\nSearch results:\n" + out[:1400]
+                                )
                     if name == "screen_read" and out.startswith("ACTIVE WINDOW:"):
                         if out == last_screen:
                             out = (
@@ -712,12 +936,71 @@ class Agent:
                                     browser_key = ("browser_open", json.dumps(
                                         {"url": url}, sort_keys=True, ensure_ascii=False,
                                     ))
-                                    seen_calls[browser_key] = True
+                                    seen_calls.add(browser_key)
                                 else:
                                     failed_fetch = out if out.startswith("Error:") else "Error: page text unavailable."
                                     out = f"{failed_fetch}\nBrowser fallback did not retrieve page text: {browser_result}"
-                    if name in REPEATABLE_READS and not out.startswith("Skipped:"):
-                        seen_calls[call_key] = True
+                    failed = not file_content and out.casefold().startswith(("error:", "error ", "unknown tool", "user declined", "skipped:",
+                                                        "search failed", "page extraction error", "unverified:",
+                                                        "could not find a field", "requested activation of"))
+                    if name == "screen_read" and out.endswith("is not visible on screen."):
+                        failed = True
+                    if name in FILE_TOOLS and classify(out)[0] in {"error", "declined"}:
+                        failed = True
+                    if name == "run_shell" and not out.startswith("exit=0\n"):
+                        failed = True
+                    if not failed and name in {"click", "type_text", "press_keys", "scroll"}:
+                        try:
+                            if on_tool:
+                                on_tool("screen_read", {})
+                            observation = self.tools.screen_read()
+                            if not observation.startswith("ACTIVE WINDOW:"):
+                                raise ValueError(observation[:200])
+                            pasted = args.get("text") or args.get("content") or args.get("value")
+                            submitted = str(args.get("enter", args.get("press_enter", "false"))).lower() in ("true", "1", "yes", "да")
+                            if name == "type_text" and pasted and not submitted and " ".join(str(pasted).split()) not in " ".join(observation.split()):
+                                raise ValueError("Pasted text was not visible")
+                            out += "\nObserved after action:\n" + observation
+                        except Exception as exc:
+                            out = f"Unverified: {exc}. Inspect the screen before continuing.\n{out}"
+                            failed = True
+                    evidence = out
+                    if name in {"write_file", "append_file"} and not failed:
+                        evidence += "\n" + str(args.get("content", ""))
+                    if matches_step and not failed and target.get("expect", "").casefold() not in evidence.casefold():
+                        out = "Unverified: expected evidence was missing. Inspect the current state or revise the plan.\n" + out
+                        failed = True
+                    if failed:
+                        if (name == "plan_task" and step == 1) or (target and not batch_failed and not declined and previous_failed):
+                            replan = True
+                        previous_failed = True
+                        batch_failed = True
+                        if not out.startswith("Skipped:"):
+                            failed_action = (name, out[:350])
+                            if name == "run_shell" or (mutation and out.startswith(("User declined", "Unverified:"))):
+                                uncertain_calls.add(call_key)
+                    else:
+                        previous_failed = False
+                        if failed_action and failed_action[0] in {name, "plan_task", "select_tools"}:
+                            failed_action = None
+                        if matches_step:
+                            self.tools.pending_steps.pop(0)
+                            plan_finished = not self.tools.pending_steps
+                            plan_nudged = False
+                        if name == "plan_task":
+                            if failed_action and failed_action[0] in REPEATABLE_READS:
+                                failed_action = None
+                            plan_revision += 1
+                            plan_nudged = False
+                            step_limit = max(step_limit, min(MAX_STEPS + 14, step + len(self.tools.pending_steps) + 2))
+                        if name in {"browser_click", "browser_fill", "browser_open"}:
+                            seen_calls = {key for key in seen_calls if not key[0].startswith("browser_")}
+                        if name in REPEATABLE_READS:
+                            seen_calls.add(call_key)
+                        if name == "append_file":
+                            appended[append_key] = plan_revision
+                        if name == "remember":
+                            remembered = True
 
                     if web_read_only and name in ("fetch_url", "browser_open", "browser_text"):
                         page_text = out.split("LINKS ON THIS PAGE", 1)[0]
@@ -735,15 +1018,26 @@ class Agent:
                         flush=True,
                     )
 
-                    if name in FILE_TOOLS:
-                        file_ops.append(classify(out))
+                    if name in FILE_TOOLS and not out.startswith("Skipped:"):
+                        operation = classify(out)
+                        resource = (name, *(str(identity.get(field, "")) for field in ("path", "sheet", "cell", "target_range")))
+                        if operation[0] != "declined":
+                            previous = write_errors.pop(resource, None)
+                            if previous is not None:
+                                file_ops = [item for item in file_ops if item is not previous]
+                            if operation[0] == "error":
+                                write_errors[resource] = operation
+                        file_ops.append(operation)
+                        if operation[0] not in {"declined", "error"}:
+                            seen_calls = {key for key in seen_calls if key[0] not in FILE_READS}
+                            if name == "write_file":
+                                appended = {key: rev for key, rev in appended.items() if key[0] != identity.get("path")}
 
                     if source_only and name in EVIDENCE_TOOLS:
                         source_evidence.append(out)
 
                     if current_lookup and name in read_tools:
-                        web_attempted = True
-                        if name == "fetch_url":
+                        if rate_lookup and name == "fetch_url":
                             effective = EFFECTIVE_DATE.search(out)
                             source_day = _web_date(effective.group(1)) if effective else None
                             dated_official_page = url in (cbr_url, cbr_url.replace("www.", "", 1))
@@ -752,7 +1046,10 @@ class Agent:
                                     f"Error: the retrieved values take effect on {source_day:%d.%m.%Y}. "
                                     f"Fetch a source effective on {today:%d.%m.%Y}."
                                 )
-                        web_evidence.extend(usable_evidence([_clip(out.split("LINKS ON THIS PAGE", 1)[0])], min_chars=1))
+                        evidence = usable_evidence([_clip(out.split("LINKS ON THIS PAGE", 1)[0])], min_chars=1)
+                        web_evidence.extend(evidence)
+                        if name == "fetch_url":
+                            pages_read.extend(evidence)
                         if name == "fetch_url" and not out.startswith(("Error:", "Skipped:")) and url:
                             out = f"Source URL: {url}\n{out}"
 
@@ -764,6 +1061,21 @@ class Agent:
                     })
 
                 continue
+
+            if self.tools.pending_steps and not declined and not final_step and not plan_nudged:
+                messages.extend([history_msg, {"role": "user", "content": "SYSTEM: Finish the next planned step or report the blocker."}])
+                plan_nudged = True
+                continue
+            if declined and failed_action and failed_action[0] == "remember":
+                return self._finish(session, "Сохранение факта отменено.", file_ops)
+            if save_memory and not remembered and not final_step and not failed_action and not nudges:
+                nudges += 1
+                messages.append({"role": "user", "content": "SYSTEM: No fact has been saved. Use remember if the user provided a fact, otherwise ask for it."})
+                continue
+            if not remembered and re.search(r"^(?:я )?(?:запомнил[аи]?|запомню|I(?:'ve| have)? remembered)\b", content, re.I):
+                return self._finish(session, "Факт не сохранён в долговременной памяти.", file_ops)
+            if failed_action and CLAIM.search(content) and failed_action[0] not in FILE_TOOLS:
+                return self._finish(session, f"Не удалось подтвердить результат {failed_action[0]}: {failed_action[1]}", file_ops)
 
             # 2. Source-only mode: require retrieved evidence.
             if source_only:
@@ -800,7 +1112,7 @@ class Agent:
                     messages.append({
                         "role": "user",
                         "content": (
-                            "Your previous response was empty. "
+                            "SYSTEM: Your previous response was empty. "
                             "Continue the task using the available tools. "
                             "If the task is complete, provide a concise "
                             "final answer. Do not repeat completed actions."
@@ -867,14 +1179,50 @@ class Agent:
                     )
 
             if current_lookup:
-                stated_today = CLAIMED_TODAY.search(content)
-                claimed_values = set(DECIMAL_VALUE.findall(content.replace(",", ".")))
-                retrieved_values = set(DECIMAL_VALUE.findall("\n".join(web_evidence).replace(",", ".")))
-                if (
-                    (stated_today and _web_date(stated_today.group(1)) != today)
-                    or (web_attempted and not web_evidence)
+                answer_text = WEB_URL.sub("", re.sub(r"[*_`]", "", content))
+                relative_dates = [
+                    (value, today + datetime.timedelta(days=RELATIVE_DAY[word.lower()]))
+                    for word, value in CLAIMED_RELATIVE_DATE.findall(answer_text)
+                ]
+                evidence_text = WEB_URL.sub("", "\n".join(pages_read if when_lookup else web_evidence))
+                claimed_values = set(DECIMAL_VALUE.findall(WEB_DATES.sub("", answer_text).replace(",", ".")))
+                retrieved_values = set(DECIMAL_VALUE.findall(WEB_DATES.sub("", evidence_text).replace(",", ".")))
+                claimed_dates = {_web_date(value) for value in WEB_DATES.findall(answer_text)}
+                source_dates = {_web_date(value) for value in WEB_DATES.findall(evidence_text)}
+                claimed_partial = {_web_date(value, 2000) for value in PARTIAL_WEB_DATES.findall(WEB_DATES.sub("", answer_text))}
+                source_partial = {_web_date(value, 2000) for value in PARTIAL_WEB_DATES.findall(evidence_text)}
+                source_partial.update(value.replace(year=2000) for value in source_dates if value)
+                calendar_dates = {expected for _, expected in relative_dates}
+                moscow_time = r"\bмск\b|московскому времени|Europe/Moscow|Moscow time|UTC\s*\+\s*0?3\b"
+                invalid = (
+                    not evidence_text
+                    or any(_web_date(value, expected.year) != expected for value, expected in relative_dates)
+                    or (when_lookup and (None in claimed_dates or claimed_dates - source_dates - calendar_dates))
+                    or (when_lookup and (None in claimed_partial or claimed_partial - source_partial))
+                    or (when_lookup and (
+                        {(int(h), m) for h, m in CLOCK_TEXT.findall(answer_text)}
+                        - {(int(h), m) for h, m in CLOCK_TEXT.findall(evidence_text)}
+                    ))
+                    or (when_lookup and re.search(moscow_time, answer_text, re.I)
+                        and not re.search(moscow_time, evidence_text, re.I))
                     or claimed_values - retrieved_values
-                ):
+                )
+                if invalid:
+                    if when_lookup and pages_read and not date_repairs and step < step_limit:
+                        date_repairs += 1
+                        messages.extend((history_msg, {
+                            "role": "user",
+                            "content": (
+                                "SYSTEM: The answer did not match the retrieved source or local calendar. "
+                                f"The current local date is {today.isoformat()}. "
+                                "Answer in one or two sentences from a retrieved page. Give just the requested fact, "
+                                "the explicit source date, the source time and its stated zone, and its URL. "
+                                "If the source omits the year, leave the year out. "
+                                "Do not use relative days or convert time zones. If unsupported, say so."
+                            ),
+                        }))
+                        page_read = True
+                        continue
                     return self._finish(session, "Не удалось подтвердить актуальные данные по найденным источникам.", file_ops)
 
             # 6. Ensure requested files were actually written.

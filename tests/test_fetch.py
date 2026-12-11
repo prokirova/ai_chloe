@@ -56,6 +56,20 @@ def test_fetch_url_goes_through_the_shared_downloader(env, monkeypatch):
     assert asked == ["https://example.org/"]
 
 
+def test_fetch_url_keeps_structured_dates_from_calendar_pages(env, monkeypatch):
+    serve(monkeypatch, b"""<html><body>
+    <script type="application/ld+json">
+        {"@graph":[{"name":"Lecture","startDate":"2026-12-12T18:30:00+03:00"}]}
+    </script>
+    <p>Opening <time datetime="2026-12-13">Sunday</time> at 6.30pm</p>
+    </body></html>""")
+    text = env.tools.fetch_url("https://example.org/calendar")
+    assert "Lecture | startDate: 2026-12-12T18:30:00+03:00" in text
+    assert "Sunday (2026-12-13)" in text
+    assert "6.30pm (18:30)" in text
+    assert "@graph" not in text
+
+
 def test_xml_declared_windows_1251_is_decoded(env, monkeypatch):
     xml = '<?xml version="1.0" encoding="windows-1251"?><R><Name>Доллар США</Name></R>'.encode("windows-1251")
     serve(monkeypatch, xml)  # server sent no charset in the header

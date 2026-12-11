@@ -4,17 +4,16 @@
 aims to fit into `ctx - reserve` tokens:
 
 1. long tool results are shortened (the newest one keeps more text);
-2. if that is not enough, the oldest conversation turns are dropped
+2. older messages are reduced to excerpts relevant to the request, then the oldest turns are dropped
    (a tool call is always dropped together with its results);
-3. as a last resort the latest real user request is shortened from the middle,
+3. complete tool exchanges in long tasks become short result summaries;
+4. as a last resort the latest real user request is shortened from the middle,
    because a pasted document can be larger than the whole window.
 
 Some messages are never rewritten:
 
 * the system prompt (the agent's rules must stay intact);
-* synthetic control messages injected by the agent (`"SYSTEM: ..."` nudges);
-* short tool results, including error messages - cutting them can silently
-  remove the part the model needs ("the output hit the token limit").
+* synthetic control messages injected by the agent (`"SYSTEM: ..."` nudges).
 
 Every cut is marked with `[...truncated, ...]` so the model (and the tests)
 can tell a shortened result from a complete one.
@@ -28,13 +27,14 @@ The estimate is deliberately pessimistic: an overflow is worse than a trim.
 """
 
 import json
+import re
 
 CHARS_PER_TOKEN = 2.2  # Russian text + JSON tokenizes worse than English prose
 MESSAGE_OVERHEAD = 8  # chat-template tokens per message (role markers, separators)
 SAFETY_RATIO = 0.03  # extra headroom on top of `reserve`
 SYNTHETIC_PREFIX = "SYSTEM:"  # nudges injected by the agent, not real user input
 MIN_BUDGET = 128
-SHORT_TOOL_CHARS = 400  # tool results this short are never cut
+SHORT_TOOL_CHARS = 400
 
 
 def _tokens(text) -> int:
@@ -76,7 +76,7 @@ def budget_for(ctx, reserve=600) -> int:
 
 def _is_control(m) -> bool:
     """True for nudges the agent injects as a "user" message."""
-    return (m.get("content") or "").lstrip().startswith(SYNTHETIC_PREFIX)
+    return m.get("role") == "user" and (m.get("content") or "").lstrip().startswith(SYNTHETIC_PREFIX)
 
 
 def _marker(removed, middle=False):
@@ -129,7 +129,8 @@ def _last_real_user(msgs):
 def _drop_old_turns(msgs, tools, budget, protected):
     """Delete the oldest turns after the system prompt, never the request."""
     i = 1 if msgs and msgs[0].get("role") == "system" else 0
-    while estimate(msgs, tools) > budget and i < protected:
+    total = estimate(msgs, tools)
+    while total > budget and i < protected:
         j = i + 1
         if msgs[i].get("role") == "assistant" and msgs[i].get("tool_calls"):
             while j < len(msgs) and msgs[j].get("role") == "tool":
@@ -137,10 +138,12 @@ def _drop_old_turns(msgs, tools, budget, protected):
         j = min(j, protected)
         if j <= i:
             break
+        total -= estimate(msgs[i:j])
         del msgs[i:j]
         protected -= j - i
         # A dropped call must not leave an orphaned result at the top.
         while i < len(msgs) and msgs[i].get("role") == "tool":
+            total -= _msg_tokens(msgs[i])
             del msgs[i]
             protected -= 1
     return protected
@@ -151,19 +154,16 @@ def _trim_request(msgs, tools, budget, protected):
     if protected is None or protected >= len(msgs):
         return
     content = msgs[protected].get("content") or ""
-    limit = len(content)
-    while estimate(msgs, tools) > budget and limit > 240:
-        limit = int(limit * 0.6)
-        msgs[protected]["content"] = _middle_out(content, limit)
-    if estimate(msgs, tools) > budget:
-        msgs[protected]["content"] = _shorten(content, 240)
+    excess = estimate(msgs, tools) - budget
+    if excess > 0:
+        limit = max(1, int(len(content) - excess * CHARS_PER_TOKEN))
+        msgs[protected]["content"] = _middle_out(content, limit)[:limit]
 
 
 def fit_context(messages, tools=None, ctx=8192, reserve=600):
     """Return a copy of `messages` that aims to fit into `ctx - reserve` tokens.
 
-    The input list and its dicts are not modified. The system prompt, synthetic
-    control messages and short tool results stay byte-for-byte intact.
+    The input list and its dicts are not modified.
     """
     budget = budget_for(ctx, reserve)
     msgs = [dict(m) for m in messages]
@@ -181,7 +181,6 @@ def fit_context(messages, tools=None, ctx=8192, reserve=600):
         i
         for i, m in enumerate(msgs)
         if m.get("role") == "tool"
-        and not _is_control(m)
         and len(m.get("content") or "") > SHORT_TOOL_CHARS
     ]
     for limit in (3000, 1500, 700, SHORT_TOOL_CHARS):
@@ -196,10 +195,52 @@ def fit_context(messages, tools=None, ctx=8192, reserve=600):
     # 2) drop the oldest turns, keeping the request and the system prompt
     if protected is None:
         protected = max(len(msgs) - 1, 0)
+    # Keep the parts of old conversation turns that relate to the current request.
+    words = set(re.findall(r"\w{3,}", (msgs[protected].get("content") or "").casefold())) if msgs else set()
+    for msg in msgs[:protected]:
+        body = msg.get("content") or ""
+        if msg["role"] not in ("user", "assistant") or msg.get("tool_calls") or _is_control(msg) or len(body) < 700:
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", body)
+        relevant = [s for s in sentences if words.intersection(re.findall(r"\w{3,}", s.casefold()))]
+        excerpt = " … ".join(dict.fromkeys([*relevant, sentences[0], sentences[-1]]))
+        msg["content"] = "[Earlier excerpt] " + _middle_out(excerpt, 550)
+        if estimate(msgs, tools) <= budget:
+            return msgs
     protected = _drop_old_turns(msgs, tools, budget, protected)
     if estimate(msgs, tools) <= budget:
         return msgs
 
-    # 3) the request itself can still be larger than the whole window
+    # A single task may itself span many tool rounds. Compact complete exchanges
+    # together so providers never receive a tool result without its call.
+    total = estimate(msgs, tools)
+    i = protected + 1
+    summaries = []
+    while i < len(msgs) and total > budget:
+        if not msgs[i].get("tool_calls"):
+            i += 1
+            continue
+        end = i + 1
+        snippets = []
+        while end < len(msgs) and msgs[end]["role"] == "tool":
+            result = msgs[end]
+            snippets.append(f"{result.get('name', 'tool')}: " + _middle_out(result.get("content") or "", 240))
+            end += 1
+        if not snippets:
+            i += 1
+            continue
+        if not any(m.get("tool_calls") for m in msgs[end:]):
+            while summaries and total > budget:
+                index = summaries.pop(0)
+                total -= _msg_tokens(msgs[index])
+                msgs[index] = None
+            if total <= budget:
+                break
+        summary = {"role": "assistant", "content": "[Earlier tool results]\n" + "\n".join(snippets)}
+        total += _msg_tokens(summary) - estimate(msgs[i:end])
+        msgs[i:end] = [summary]
+        summaries.append(i)
+        i += 1
+    msgs = [msg for msg in msgs if msg is not None]
     _trim_request(msgs, tools, budget, protected)
     return msgs

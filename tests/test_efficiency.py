@@ -174,6 +174,60 @@ def test_current_lookup_keeps_old_chat_out_and_rejects_wrong_today(env, monkeypa
     assert old_text not in result
 
 
+@pytest.mark.parametrize("question, page, answer, accepted", [
+    (
+        "Когда откроется выставка?",
+        "Exhibition opening: December 12, 2026 at 18:30.",
+        "Выставка откроется завтра, **12 декабря 2026**, в 18:30.",
+        True,
+    ),
+    (
+        "Во сколько начнётся лекция?",
+        "Лекция: 12.12.2026, 19:00.",
+        "Лекция начнётся завтра, **15 декабря 2026**, в 19:00.",
+        False,
+    ),
+    (
+        "Когда выходят обновления?",
+        "Next release: December 12, 2026.",
+        "Следующий выпуск запланирован на 15 декабря 2026.",
+        False,
+    ),
+    (
+        "Когда откроется аудитория?",
+        "Opening: Saturday, 12 December (6.30pm (18:30)).",
+        "Аудитория откроется 12 декабря в 18:30.",
+        True,
+    ),
+])
+def test_general_date_lookup_uses_sources_and_local_calendar(env, monkeypatch, question, page, answer, accepted):
+    monkeypatch.setattr(agent_mod, "local_now", lambda: NS(date=lambda: date(2026, 12, 11)))
+    monkeypatch.setattr(env.tools, "web_search", lambda query: "Listing\nhttps://example.org/calendar\nDec 15, 2026")
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url, **kw: page)
+    requests = []
+    responses = [
+        reply("", [call("web_search", query=question)]),
+        reply(answer),
+    ]
+    if not accepted:
+        responses.append(reply(answer))
+    steps = iter(responses)
+
+    def fake_chat(**request):
+        requests.append(request)
+        return next(steps)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    result = env.agent.run(question, env.session)
+
+    assert len(requests) == (2 if accepted else 3)
+    assert {tool["function"]["name"] for tool in requests[0]["tools"]} == {"web_search", "fetch_url"}
+    assert "Tomorrow is 2026-12-12" in requests[0]["messages"][0]["content"]
+    assert any(page in message["content"] for message in requests[1]["messages"])
+    if not accepted:
+        assert requests[-1]["tools"] is None
+    assert (result == answer) if accepted else result.startswith("Не удалось подтвердить")
+
 def test_current_lookup_rejects_old_rate_article(env, monkeypatch):
     old = date.today() - timedelta(days=2)
     old_text = f"{old.day} {RUSSIAN_MONTHS[old.month - 1]} {old.year}"

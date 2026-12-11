@@ -33,6 +33,7 @@ def test_classify_matches_real_tool_results(real_tools):
     assert classify(tools.write_file("a.txt", "y")) == ("overwritten", str(ws / "a.txt"))
     assert classify(tools.append_file("a.txt", "z")) == ("appended", str(ws / "a.txt"))
 
+    tools.require_confirmation = True
     tools.confirm = lambda q: False
     assert classify(tools.write_file("b.txt", "x")) == ("declined", str(ws / "b.txt"))
     assert classify(tools.append_file("a.txt", "x")) == ("declined", str(ws / "a.txt"))
@@ -101,7 +102,7 @@ def script(monkeypatch, *replies):
 def test_model_lies_after_declined_write(env):
     script(env.monkeypatch, reply("", [call("write_file", path="a.txt", content="hi")]), reply("Файл создан!"))
 
-    answer = env.agent.run("create a.txt", env.session, confirm=lambda q: False)
+    answer = env.agent.run("Create a.txt, but ask for permission first", env.session, confirm=lambda q: False)
 
     assert "Запись отменена" in answer
     assert "Файл создан!" not in answer
@@ -118,8 +119,8 @@ def test_error_is_reported_even_if_model_says_done(env):
     assert "Готово" not in answer
 
 
-@pytest.mark.parametrize("allowed", [True, False])
-def test_excel_cell_edit_reports_actual_outcome(env, allowed):
+@pytest.mark.parametrize("explicit, allowed", [(False, False), (True, True), (True, False)])
+def test_excel_cell_edit_reports_actual_outcome(env, explicit, allowed):
     from openpyxl import Workbook, load_workbook
 
     path = env.ws / "budget.xlsx"
@@ -137,10 +138,20 @@ def test_excel_cell_edit_reports_actual_outcome(env, allowed):
         reply("", [call("write_cell", path=path.name, cell="B2", value=42, sheet="Budget")]),
         reply("Я изменил ячейку."),
     )
-    answer = env.agent.run("Поставь 42 в Budget!B2 в budget.xlsx", env.session, confirm=lambda q: allowed)
+    prompts = []
+    request = "Поставь 42 в Budget!B2 в budget.xlsx"
+    if explicit:
+        request += ". Сначала спроси моего разрешения."
 
+    def confirm(question):
+        prompts.append(question)
+        return allowed
+
+    answer = env.agent.run(request, env.session, confirm=confirm)
+
+    assert len(prompts) == int(explicit)
     assert str(path) in answer
-    if allowed:
+    if allowed or not explicit:
         assert answer.startswith("✅ Ячейка обновлена")
         workbook = load_workbook(path)
         try:

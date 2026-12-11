@@ -127,3 +127,31 @@ def test_tiny_window_does_not_crash():
     out = fit_context(msgs, TOOLS, ctx=600, reserve=250)
     assert out
     assert out[-1]["role"] in {"user", "assistant", "tool"}
+
+
+def test_old_constraint_survives_compression():
+    original = "Введение. " + "Первая часть. " * 500 + "Проект Орион допускает только CSV. " + "Подробности. " * 500
+    messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": original},
+                {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Вспомни проект Орион"}]
+    fitted = fit_context(messages, ctx=1800, reserve=500)
+    assert "только CSV" in fitted[1]["content"] and estimate(fitted) <= budget_for(1800, 500)
+    assert messages[1]["content"] == original
+
+
+def test_long_task_preserves_request_and_last_observation():
+    messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "Save and check the data"}]
+    for i in range(15):
+        messages.extend([
+            {"role": "assistant", "tool_calls": [{"id": str(i), "type": "function", "function": {
+                "name": "write_file", "arguments": "x" * (20000 if i == 14 else 700),
+            }}]},
+            {"role": "tool", "tool_call_id": str(i), "name": "write_file",
+             "content": f"SYSTEM: observation {i} " + "y" * 900},
+        ])
+    messages.append({"role": "user", "content": "SYSTEM: Next planned step: read_file"})
+    fitted = fit_context(messages, TOOLS, ctx=1800, reserve=600)
+    assert estimate(fitted, TOOLS) <= budget_for(1800, 600)
+    assert fitted[:2] == messages[:2] and fitted[-1] == messages[-1]
+    assert "observation 14" in fitted[-2]["content"]
+    calls = [call["id"] for msg in fitted for call in msg.get("tool_calls", [])]
+    assert calls == [msg["tool_call_id"] for msg in fitted if msg["role"] == "tool"]

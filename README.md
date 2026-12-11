@@ -26,8 +26,14 @@ Chloe will not answer until a tool has really retrieved text, checks that long q
 and otherwise says "Not verified from the source".
 
 ## Tools the agent has
-list_dir, read_file, write_file (create/replace), append_file (add to the end), run_shell,
-web_search, fetch_url (read a page without the browser), browser_* (own Chrome), remember.
+Chloe sends the local model a selection of tools for each request. It can use `select_tools`
+to enable files, spreadsheets, web browsing, desktop control, shell commands or memory.
+For dependent actions, `plan_task` records the remaining tools in order. The agent supplies
+arguments when each step runs. A failed check pauses dependent actions
+so the model can inspect the result, retry a read or revise the plan.
+
+The agent checks saved data and reads the screen after desktop input. When space runs low,
+it keeps relevant excerpts of earlier messages and condenses completed tool exchanges.
 
 ## Tests
     pip install -r requirements-dev.txt
@@ -35,7 +41,7 @@ web_search, fetch_url (read a page without the browser), browser_* (own Chrome),
 Tests run in a throw-away home folder and never touch ~/.dave or your workspace.
 
 ## Safety
-- Writing files, shell commands, and clicking things like "buy/send/submit" always ask first.
+- Creating files, appending text, and editing Excel cells proceed directly unless you ask for confirmation. Replacing a whole file, shell commands, and risky actions such as clicking "buy/send/submit" ask first.
 - Files are limited to your home folder; ~/.ssh, ~/.aws, keychains etc. are blocked.
 - Overwriting an existing file is labelled OVERWRITE in the confirmation; Telegram attachments get a unique safe name in `inbox/`.
 - The browser uses its own profile in ~/.dave, not your normal Chrome.
@@ -43,4 +49,6 @@ Tests run in a throw-away home folder and never touch ~/.dave or your workspace.
 ## Honest limits
 Local 4B-14B models are much weaker than Claude/Codex: expect mistakes on long multi-step jobs.
 Better results: bigger model (`DAVE_MODEL=qwen3:14b` or `qwen3:32b`), smaller tasks, clear instructions.
-Memory (chats + facts) lives in ~/.dave/memory.db; `/facts` and `/forget <id>` manage it.
+Chats and saved facts live in `~/.dave/memory.db`. Ask Chloe to remember a fact to make it
+available across sessions. `recall` searches saved facts and earlier messages in the current
+session by keyword. `/new` clears the current chat. `/facts` lists saved facts and `/forget <id>` removes one.

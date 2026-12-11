@@ -19,6 +19,18 @@ def make_tools(tmp_path, monkeypatch):
     return tools, workspace
 
 
+def test_read_file_reports_truncation_and_reads_unicode_tail(tmp_path, monkeypatch):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    path = workspace / "long.txt"
+    path.write_text("Длинная строка\n" * 900 + "Код проверки: CHLOE-4827\n", encoding="utf-8-sig")
+
+    assert "tail_lines" in tools.read_file(path.name)
+    assert tools.read_file(path.name, tail_lines=1) == "Код проверки: CHLOE-4827\n"
+    assert tools.read_file(path.name, tail_lines=0).startswith("Error:")
+    long_tail = tools.read_file(path.name, tail_lines=2)
+    assert long_tail == "Длинная строка\nКод проверки: CHLOE-4827\n"
+
+
 def test_write_file_creates_file(tmp_path, monkeypatch):
     tools, workspace = make_tools(tmp_path, monkeypatch)
 
@@ -66,6 +78,7 @@ def test_append_file_respects_confirmation(tmp_path, monkeypatch):
     path.write_text("Original")
 
     tools.confirm = lambda question: False
+    tools.require_confirmation = True
     result = tools.append_file("notes.txt", " extra")
 
     assert path.read_text() == "Original"
