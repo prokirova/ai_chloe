@@ -1244,6 +1244,18 @@ class Desktop:
 
         selected = self._activate(window)
 
+        if IS_MAC:
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(selected.pid)
+            for _ in range(10):
+                front = next((win for win in _mac_windows() if win.pid == selected.pid), None)
+                if app is not None and app.isActive() and front and front.hwnd == selected.hwnd:
+                    break
+                time.sleep(0.05)
+            else:
+                return f"Error: could not confirm keyboard focus in '{selected.title}'. No keys sent."
+        elif user32.GetForegroundWindow() != selected.hwnd:
+            return f"Error: could not confirm keyboard focus in '{selected.title}'. No keys sent."
+
         for parts in parsed:
             if len(parts) > 1:
                 pyautogui.hotkey(*parts)
@@ -1255,7 +1267,7 @@ class Desktop:
         time.sleep(0.4)
         self.items = []
 
-        return f"Pressed {keys} in '{selected.title}'."
+        return f"Sent {keys} to '{selected.title}'. Read the screen to verify the result."
 
     def scroll(self, direction="down", amount="5", window=""):
         pyautogui = _need()

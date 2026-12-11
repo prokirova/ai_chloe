@@ -52,5 +52,9 @@ def main():
         if text.startswith("/forget "):
             memory.forget(int(text.split()[1]))
             continue
-        reply = agent.run(text, "cli", confirm)
+        try:
+            reply = agent.run(text, "cli", confirm)
+        except KeyboardInterrupt:
+            print("\nВыполнение запроса прервано.")
+            continue
         print(f"\ndave > {reply}")

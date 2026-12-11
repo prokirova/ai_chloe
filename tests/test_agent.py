@@ -9,6 +9,7 @@ import dave.agent as agent_mod
 import dave.llm as llm
 import dave.tools as tools_module
 from dave.agent import NUDGE, SYSTEM, Agent
+from dave import apps
 from dave.tools import SCHEMAS, Tools
 
 
@@ -18,6 +19,41 @@ def call(name, **args):
 
 def reply(content="", calls=None):
     return NS(message=NS(content=content, tool_calls=calls))
+
+
+@pytest.mark.parametrize("name", ["chrome", "\ufffdchrome", "\udcffchrome"])
+def test_quick_open_chooses_google_chrome(env, monkeypatch, name):
+    installed = {"Home": "/apps/Home.app", "Google Chrome": "/apps/Google Chrome.app",
+                 "Chrome for Testing": "/apps/Chrome for Testing.app"}
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: installed)
+    launched = []
+    monkeypatch.setattr(apps, "_launch", launched.append)
+
+    answer = env.agent.run(f"открой {name}", env.session)
+
+    assert launched == [installed["Google Chrome"]]
+    assert answer == "• chrome: Opened app: Google Chrome."
+
+
+def test_open_app_does_not_launch_a_fuzzy_match(monkeypatch):
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: {"Home": "/apps/Home.app"})
+    monkeypatch.setattr(apps, "_launch", lambda target: pytest.fail(f"Unexpected launch: {target}"))
+
+    assert apps.open_app("hrome").startswith("Error:")
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_switch_window_uses_desktop_without_model(env, monkeypatch, found):
+    def switch(name):
+        assert name == "Chrome"
+        if not found:
+            raise LookupError("Window unavailable")
+        return "Switched to Chrome."
+
+    monkeypatch.setattr(env.agent.tools, "switch_window", switch)
+    monkeypatch.setattr(agent_mod, "llm_chat", lambda **kw: pytest.fail("Unexpected model request"))
+    answer = env.agent.run("Переключись на окно Chrome", env.session)
+    assert ("Switched to Chrome." if found else "Не удалось переключить окно.") in answer
 
 
 @pytest.fixture

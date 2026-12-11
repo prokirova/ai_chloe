@@ -24,6 +24,12 @@ COMPUTER CONTROL:
 - You cannot see the screen unless you call screen_read. Never guess what is open or what state an app is in.
 - Before doing anything inside an app, call screen_read FIRST.
 - Work in small steps: screen_read -> click/type_text/press_keys/scroll -> screen_read again.
+- Use the current screen_read result, including one already provided by the agent. Read again after an action or when waiting for an app to open.
+- A window title or text in the page body does not identify a button. If you cannot identify the requested control, use a known shortcut for the target application and OS, or report that the control is unavailable.
+- Browser tab shortcuts on macOS are cmd+t to open and cmd+w to close the current tab. On Windows use ctrl+t and ctrl+w. Closing a tab is distinct from closing the app.
+- When asked to type in a blank document, look for an editor window. If the intended editor shows a file picker, select New Document before typing. Only switch to an app relevant to the request.
+- For multi-action requests, verify each action before continuing. If a shortcut's result is unclear or the requested destination window is missing, report that instead of switching to unrelated windows.
+- The latest user request determines the current task. Use earlier conversation only as context and do not resume earlier tasks unless asked.
 - Never ask the user for information that the app itself can show.
 - To type into a field, click the field first.
 - Use switch_window to change windows and close_app to close a program.
@@ -274,9 +280,15 @@ NOT_APP = re.compile(r"http|www\.|\.\w{2,4}\b|сайт|файл|папк|вкл�
 BUTTON_RE = re.compile(
     r"(?:нажми|кликни|выключи|включи|переключи|press|click|turn off|turn on)\s+(?:на\s+)?(?:кнопку\s+|кнопка\s+)?[\"']?([^\"']+)[\"']?$", re.I)
 
+SWITCH_RE = re.compile(
+    r"^(?:пожалуйста[, ]+)?(?:переключись\s+на\s+окно|switch\s+to\s+(?:the\s+)?window)\s+(.+)$",
+    re.I,
+)
+
+
 def _split_names(raw):
     raw = re.sub(FORCE_RE, "", raw).strip(" .!?,;")
-    names = [n.strip(" .!?,;\"'«»") for n in re.split(r"\s*(?:,|;|\bи\b|\band\b|&|\+)\s*", raw, flags=re.I)]
+    names = [n.strip(" .!?,;\"'«»\ufffd") for n in re.split(r"\s*(?:,|;|\bи\b|\band\b|&|\+)\s*", raw, flags=re.I)]
     names = [n for n in names if n]
     if not names or len(names) > 5 or any(len(n) > 30 or len(n.split()) > 3 for n in names):
         return None
@@ -315,6 +327,15 @@ class Agent:
         t = text.strip()
         if NOT_APP.search(t):
             return None
+
+        switch = SWITCH_RE.fullmatch(t)
+        if switch and not ACTION_REQUEST.search(switch[1]):
+            names = _split_names(switch[1])
+            if names and len(names) == 1:
+                try:
+                    return self.tools.switch_window(name=names[0])
+                except LookupError as exc:
+                    return f"Не удалось переключить окно. {exc}"
 
         # Разбиваем запрос на части по союзам "и", запятым и т.д.
         parts = re.split(r"\s*(?:,\s*и\s+|,\s*|\s+и\s+)\s*", t)
@@ -488,6 +509,7 @@ class Agent:
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
         answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
         seen_calls = {}
+        last_screen = None
         browser_attempts = set()
         allow_browser_fallback = not NO_BROWSER.search(text)
         page_read = False
@@ -651,6 +673,17 @@ class Agent:
                         out = f"Error: {type(e).__name__}: {e}"
 
                     out = str(out)
+                    if name == "screen_read" and out.startswith("ACTIVE WINDOW:"):
+                        if out == last_screen:
+                            out = (
+                                "Screen unchanged. Use the previous screen result. "
+                                "Take the next action only if you can identify it, "
+                                "or explain what is blocking the task.\n\n" + out
+                            )
+                        else:
+                            last_screen = out
+                    else:
+                        last_screen = None
                     if name in ("fetch_url", "browser_open"):
                         url = args.get("url")
                         if name == "fetch_url":

@@ -63,6 +63,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.setattr(tools_module, "WORKDIR", workspace)
     monkeypatch.setattr(llm, "LLM_PROVIDER", "llama")
+    spec = llm.PROVIDERS["llama"]
+    monkeypatch.setattr(llm, "_client_key", (spec["base_url"], spec["api_key"]))
 
     seen = []
 
@@ -181,3 +183,20 @@ def test_model_server_down_returns_text_not_traceback(env, monkeypatch):
 def test_num_predict_default_fits_a_long_document():
     from dave.config import NUM_PREDICT
     assert NUM_PREDICT >= 2048
+
+
+@pytest.mark.parametrize("code, expected_waits", [("1305", [3, 5]), ("1308", [])])
+def test_zai_retries_transient_limits_only(monkeypatch, code, expected_waits):
+    waits = []
+    monkeypatch.setattr(llm.time, "sleep", waits.append)
+    response = NS(
+        request=NS(headers={}), status_code=429, headers={"retry-after": "3"},
+        history=[], next_request=None,
+    )
+
+    def create(**request):
+        raise llm.RateLimitError("Rate limited", response=response, body={"error": {"code": code}})
+
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        llm._complete_zai(create, {})
+    assert waits == expected_waits

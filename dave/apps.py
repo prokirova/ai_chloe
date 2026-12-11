@@ -28,7 +28,8 @@ ALIASES = {
     "панель управления": "control.exe",
     "параметры": "ms-settings:",
     "настройки": "ms-settings:",
-    "хром": "chrome",
+    "chrome": "google chrome",
+    "хром": "google chrome",
     "телеграм": "telegram",
     "телеграмм": "telegram",
     "ворд": "word",
@@ -123,14 +124,13 @@ def _match(query: str, names):
     hits = sorted((n for k, n in by_norm.items() if q in k), key=len)
     if not hits:
         hits = sorted((n for k, n in by_norm.items() if all(w in k for w in q.split())), key=len)
-    if not hits:
-        close = difflib.get_close_matches(q, list(by_norm), n=3, cutoff=0.6)
-        hits = [by_norm[c] for c in close]
-    return (hits[0], hits[1:6]) if hits else (None, [])
+    if len(hits) == 1:
+        return hits[0], []
+    return None, hits[:5]
 
 
 def open_app(name: str) -> str:
-    query = (name or "").strip().strip("\"'«»")
+    query = (name or "").strip().strip("\"'«»\ufffd").strip()
     if not query:
         return "Error: open_app needs the application name."
     if query.lower().endswith((".exe", ".app")) and query.lower() not in ALIASES:
@@ -140,15 +140,16 @@ def open_app(name: str) -> str:
 
     apps = installed()
     best, others = _match(search.removesuffix(".exe"), apps)
-    if best is None:  # the app may have been installed a moment ago
+    if best is None and not others:  # the app may have been installed a moment ago
         apps = installed(refresh=True)
         best, others = _match(search.removesuffix(".exe"), apps)
 
     try:
         if best:
             _launch(apps[best])
-            more = f" Other matches: {', '.join(others)}." if others else ""
-            return f"Opened app: {best}.{more}"
+            return f"Opened app: {best}."
+        if others:
+            return f"Error: multiple apps match '{query}': {', '.join(others)}. Use the exact name."
         if SYSTEM == "Windows":  # built-in tools that are not in the Start menu: notepad.exe, ms-settings:, ...
             target = alias if alias and (alias.endswith(":") or shutil.which(alias)) else shutil.which(query + ".exe")
             if target:

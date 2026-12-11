@@ -29,3 +29,50 @@ MAX_STEPS = 8
 
 # Paths the agent may never read or write
 BLOCKED = [".ssh", ".aws", ".gnupg", "Library/Keychains", ".dave/browser-profile", ".env"]
+
+# ---------------------------------------------------------------------------
+# OpenAI-совместимые провайдеры
+# ---------------------------------------------------------------------------
+
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.getenv(name)
+        if value:
+            return value.strip()
+    return default
+
+
+ZAI_API_KEY = _env_first("DAVE_ZAI_KEY", "ZAI_API_KEY", "ZHIPUAI_API_KEY")
+ZAI_BASE_URL = os.getenv("DAVE_ZAI_URL", "https://api.z.ai/api/paas/v4").rstrip("/")
+ZAI_MODEL = os.getenv("DAVE_ZAI_MODEL", "glm-4.7-flash")
+ZAI_THINKING = os.getenv("DAVE_ZAI_THINKING", "auto").strip().lower()  # auto | on | off
+
+PROVIDERS = {
+    "llama": dict(
+        base_url=LLAMA_BASE_URL,
+        api_key="local",
+        model=LLAMA_MODEL,
+        extra_keys=("top_k",),
+        extra_body={},
+        drop=(),
+        normalize_content=False,
+        max_temperature=2.0,
+        max_tools=None,
+    ),
+    "zai": dict(
+        base_url=ZAI_BASE_URL,
+        api_key=ZAI_API_KEY,
+        model=ZAI_MODEL,
+        extra_keys=(),
+        extra_body=(
+            {"thinking": {"type": "disabled"}} if ZAI_THINKING == "off" else {}
+        ),
+        drop=("top_k",),
+        normalize_content=True,
+        max_temperature=1.0,
+        max_tools=128,
+    ),
+    # "kimi": dict(base_url=KIMI_BASE_URL, api_key=KIMI_API_KEY, model=KIMI_MODEL,
+    #              extra_keys=(), extra_body={}, drop=("top_k",),
+    #              normalize_content=True, max_temperature=1.0, max_tools=None),
+}
