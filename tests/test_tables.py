@@ -128,3 +128,16 @@ def test_failed_table_write_overrides_a_false_success_claim():
 def test_table_tools_are_visible_to_the_model():
     names = {s["function"]["name"] for s in SCHEMAS}
     assert {"read_table", "write_table", "set_formula", "fill_formula", "read_formulas"} <= names
+
+
+def test_workspace_prefix_and_formulas(env):
+    from openpyxl import load_workbook
+    tools, ws = env
+    rows = [[i, 2, f"=A{i}*B{i}"] for i in range(2, 22)]
+    tools.write_table(f"{ws.name}/products.xlsx", ["A", "B", "Total"], rows)
+    assert not (ws / ws.name).exists()
+    assert json.loads(tools.read_table("products.xlsx"))["rows"] == rows
+    assert json.loads(tools.read_file("products.xlsx"))["rows"] == rows
+    book = load_workbook(ws / "products.xlsx")
+    assert all(c.font.bold for c in book.active[1])
+    book.close()

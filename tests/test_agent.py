@@ -678,3 +678,104 @@ def test_repeated_search_guides_model_to_actual_sources(env, monkeypatch):
     assert env.agent.run("Найди в интернете информацию", env.session) == "Source content"
     assert "No new search results" in last_tool_result(seen[2])
     assert visited == [link]
+
+
+@pytest.mark.parametrize("answer_text", ["31773", "31 773"])
+def test_calculator_inputs_before_checking_result(env, monkeypatch, answer_text):
+    api = env.agent.tools
+    keys = []
+    monkeypatch.setattr(api, "open_app", lambda name: "Opened app: Calculator.")
+    monkeypatch.setattr(api, "press_keys", lambda window, keys: pressed(window, keys))
+
+    def pressed(window, sequence):
+        keys.append((window, sequence))
+        return "Sent keys"
+
+    monkeypatch.setattr(api, "screen_read", lambda: "ACTIVE WINDOW: Calculator\n[3] statictext '31 773'")
+    script(monkeypatch, reply(calls=[call("plan_task", steps=[{"tool": "open_app"}, {"tool": "screen_read"}])]),
+           reply(calls=[call("open_app", name="Calculator")]), reply(calls=[call("screen_read")]),
+           reply(calls=[call("press_keys", window="Calculator", keys="esc 357*89 enter")]), reply(answer_text))
+    answer = env.agent.run("Открой калькулятор, посчитай 357 × 89 через графический интерфейс и скажи, какой результат отображается на экране.", env.session)
+    assert keys == [("Calculator", "esc 357*89 enter")], answer
+    assert answer_text in answer
+
+
+def test_research_deliverables(env, monkeypatch):
+    desktop = Path.home() / "Desktop"
+    monkeypatch.setattr(tools_module, "desktop_path", lambda: desktop)
+    api = env.agent.tools
+    facts = []
+    monkeypatch.setattr(api, "remember", lambda fact: facts.append(fact) or "Saved.")
+    monkeypatch.setattr(api, "web_search", lambda query: f"Title\nhttps://example.org/{query}\nSource text")
+    root = desktop / "Study"
+    actions = [call("web_search", query="A"), call("web_search", query="B"),
+               call("write_table", path="Study/research.xlsx", columns=["Название", "Год"], rows=[["A", 2000], ["B", 2001]]),
+               call("write_file", path="Desktop/Study/report.txt", content="https://example.org/A https://example.org/B"),
+               call("write_file", path=str(root / "conclusions.txt"), content="A раньше"),
+               call("remember", fact=str(root))]
+    script(monkeypatch, reply(calls=[call("plan_task", steps=[{"tool": a.function.name} for a in actions[:-1]])]),
+           *(reply(calls=[a]) for a in actions), reply("Файлы проверены"))
+    text = ("Найди в интернете 2 примера. Создай на рабочем столе папку Study, сохрани Excel, "
+            "отчёт со ссылками и выводы, запомни расположение проекта.")
+    answer = env.agent.run(text, env.session)
+    assert "проверены" in answer and str(root) in facts[0]
+    assert json.loads(api.read_table(str(root / "research.xlsx")))["rows"] == [["A", 2000], ["B", 2001]]
+    assert "https://example.org/B" in (root / "report.txt").read_text()
+    assert (root / "conclusions.txt").read_text() == "A раньше"
+
+
+def test_sample_formula_table_is_one_verified_write(env, monkeypatch):
+    rows = [[i, 5, f"=A{i}*B{i}"] for i in range(2, 22)]
+    script(monkeypatch, reply(calls=[call("write_table", path="workspace/t.xlsx",
+                                        columns=["Цена", "Количество", "Стоимость"], rows=rows)]),
+           reply("Готово"))
+    result = env.agent.run("Создай Excel с 20 вымышленными товарами. Добавь формулы.", env.session)
+    assert "Готово" in result and not env.agent.tools.pending_steps
+    assert json.loads(env.agent.tools.read_table("t.xlsx"))["rows"] == rows
+
+
+def test_missing_sources_do_not_create_project_or_save_memory(env, monkeypatch):
+    api = env.agent.tools
+    monkeypatch.setattr(api, "web_search", lambda query: "SEARCH FAILED")
+    monkeypatch.setattr(api, "remember", lambda fact: pytest.fail("Unexpected save"))
+    script(monkeypatch, reply(calls=[call("plan_task", steps=[{"tool": "web_search"}, {"tool": "remember"}])]),
+           reply(calls=[call("web_search", query="A")]), reply("нет источников"), reply("нет источников"))
+    text = ("Найди в интернете 2 примера. Создай на рабочем столе папку Study, сохрани Excel, "
+            "отчёт со ссылками и выводы, запомни расположение проекта.")
+    assert "нет источников" in env.agent.run(text, env.session)
+    assert not (Path.home() / "Desktop" / "Study").exists()
+
+
+def test_calculator_delayed_launch_ignores_unrelated_title(monkeypatch):
+    from dave import desktop
+
+    other = desktop.Win(1, "Calculator", "Safari", 10, False)
+    app = desktop.Win(2, "Calculator", "Calculator", 20, False)
+    monkeypatch.setattr(desktop, "IS_MAC", True)
+    windows = iter([[other]] * 17 + [[other, app]])
+    monkeypatch.setattr(desktop, "_windows", lambda: next(windows))
+    monkeypatch.setattr(desktop, "_own_pids", lambda: set())
+    monkeypatch.setattr(desktop, "time", NS(sleep=lambda _: None))
+    gui = desktop.Desktop()
+    gui.launched = "Calculator"
+    assert gui._target_window("Calculator") == app
+
+
+def test_mac_calculator_uses_keypad_for_multiplication(monkeypatch):
+    from dave import desktop
+
+    gui = desktop.Desktop()
+    keys = []
+    events = []
+    monkeypatch.setattr(desktop, "IS_MAC", True)
+    monkeypatch.setattr(desktop, "time", NS(sleep=lambda _: None))
+    monkeypatch.setattr(desktop, "_need", lambda: NS(KEYBOARD_KEYS=["esc", "enter"], press=keys.append))
+    monkeypatch.setattr(gui, "_keyboard_window", lambda _: desktop.Win(2, "Calculator", "Calculator", 20, False))
+    monkeypatch.setattr(desktop, "Quartz", NS(
+        CGEventCreateKeyboardEvent=lambda _, key, down: (key, down),
+        CGEventSetFlags=lambda *args: None, kCGEventFlagMaskNumericPad=1,
+        CGEventPostToPid=lambda pid, event: events.append((pid, event)),
+    ), raising=False)
+    gui.press_keys("esc 357*89 enter", "Calculator")
+    assert keys == ["esc", "3", "5", "7", "8", "9", "enter"]
+    assert events == [(20, (67, True)), (20, (67, False))]

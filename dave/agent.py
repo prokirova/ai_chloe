@@ -77,6 +77,8 @@ COLLECTING DATA (be efficient: every step costs time):
 EXCEL / SPREADSHEET RULES:
 - For exact XLSX addresses, call read_formulas once with the exact range and sheet. Use read_table for a general preview only.
 - To write an ordinary text value, number or boolean into ONE existing Excel cell, use write_cell.
+- For new tables write_table saves and verifies all rows, formulas and bold XLSX headers in one call.
+  Put the formulas directly in the rows. Use a relative filename unless the user specified a directory.
 - To write an Excel formula into ONE cell, use set_formula. Do not use write_table for a single-cell edit.
 - To fill a formula across a range, use fill_formula.
 - The tool handles confirmation when the user requests it. Call the tool directly. Never claim success if it was declined or returned an error.
@@ -620,6 +622,11 @@ class Agent:
         plan_revision = 0
         last_screen = None
         observed_screen = ""
+        needs_input = desktop_task and bool(re.search(
+            r"\b(?:введи|нажми|вставь|кликни|посчитай|вычисли|рассчитай|type|press|paste|click|calculate)\b",
+            text, re.I,
+        )) and not re.search(r"\b(?:не|don't|never|not)\b", text, re.I)
+        calendar_excerpt = ""
         batched_keys = 0
         browser_attempts = set()
         missing_urls = set()
@@ -671,9 +678,17 @@ class Agent:
                     "Say which data could not be verified."
                 ),
             })
+        # A mixed request needs a budget for production after gathering evidence.
+        mixed = web_request and not (current_lookup or research or web_read_only) and bool(
+            self.tools.groups & {"files", "tables"} and ACTION_REQUEST.search(text)
+        )
+        if mixed:
+            sequential = True
         step_limit = MAX_STEPS
         if current_lookup:
             step_limit = min(MAX_STEPS, CURRENT_LOOKUP_STEPS)
+        elif mixed:
+            step_limit = MAX_STEPS + 14
         elif sequential or (desktop_task and ACTION_REQUEST.search(text)):
             step_limit = MAX_STEPS + 6
         failed_action = None
@@ -684,6 +699,7 @@ class Agent:
         restricted_web = web_read_only or current_lookup or research
         plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
         markup_retries = 0
+        context_limit = NUM_CTX
         step = 0
         while step < step_limit:
             step += 1
@@ -737,6 +753,12 @@ class Agent:
             request_messages = messages
             if next_tool and not final_step:
                 next_step = json.dumps(self.tools.pending_steps[0], ensure_ascii=False)
+                if needs_input and next_tool == "press_keys":
+                    step_tools = [s for s in available_tools if s["function"]["name"] == next_tool]
+                    next_step += " Use the exact requested input. For arithmetic use one sequence, e.g. esc 24*3 enter."
+                if mixed:
+                    next_step += " Remaining: " + ", ".join(item["tool"] for item in self.tools.pending_steps[1:])
+                    step_tools = [s for s in available_tools if s["function"]["name"] == next_tool]
                 request_messages = [*messages, {"role": "user", "content": "SYSTEM: Next planned step: " + next_step[:600]}]
             if (plan_first and step == 1) or (replan and not final_step):
                 replan = False
@@ -751,9 +773,16 @@ class Agent:
                     steps["items"]["properties"]["tool"]["enum"] = sorted(actions)
                 hints = [f"{fn['name']}: {fn['description'][:90]}" for fn in (s["function"] for s in SCHEMAS)
                          if fn["name"] in actions]
+                if mixed:
+                    hints.insert(0, "Plan ALL outputs including files and requested memory. Reserve at least half "
+                                    "the steps for outputs. Use short focused searches, one subject per query. Use up to 12 total steps. Writes create parent folders "
+                                    "and verify the saved content. Use the actual retrieved URLs in reports.")
+                if "tables" in self.tools.groups:
+                    hints.insert(0, "write_table handles formatting, formulas and verification in one step. "
+                                    "Use set_formula only for edits to existing data.")
                 if desktop_task:
                     hints.insert(0, "For a keyboard-driven UI: inspect it, then prefer one press_keys sequence. "
-                                    "Input actions already include the resulting screen. Avoid speculative clicks.")
+                                    "Opening and reading alone cannot perform input. Include press_keys for expressions, end with enter. Input already returns the screen.")
                 request_messages = [*messages, {"role": "user", "content": (
                     'SYSTEM: Call plan_task once. Plan only the remaining requested actions in order. '
                     'Each step contains only "tool". Use the most precise tool. Skip unnecessary lookups. '
@@ -762,18 +791,18 @@ class Agent:
                 )}]
             try:
                 fixed_cost = estimate(request_messages[:1], step_tools)
-                reserve = min(answer_budget + 100, max(356, budget_for(NUM_CTX, 0) - fixed_cost - 1000))
-                fitted = fit_context(request_messages, step_tools, ctx=NUM_CTX, reserve=reserve)
-                if estimate(fitted, step_tools) > budget_for(NUM_CTX, reserve):
-                    fitted = fit_context(request_messages, step_tools, ctx=NUM_CTX, reserve=356)
-                room = budget_for(NUM_CTX, 0) - estimate(fitted, step_tools) - 100
+                reserve = min(answer_budget + 100, max(356, budget_for(context_limit, 0) - fixed_cost - 1000))
+                fitted = fit_context(request_messages, step_tools, ctx=context_limit, reserve=reserve)
+                if estimate(fitted, step_tools) > budget_for(context_limit, reserve):
+                    fitted = fit_context(request_messages, step_tools, ctx=context_limit, reserve=356)
+                room = budget_for(context_limit, 0) - estimate(fitted, step_tools) - 100
                 if room <= 0:
                     return self._finish(session, "Для запроса и инструментов не хватает контекста. Увеличь DAVE_CTX.", file_ops)
                 msg, history_msg = llm_chat(
                     messages=fitted,
                     tools=step_tools,
                     options={
-                        "num_ctx": NUM_CTX,
+                        "num_ctx": context_limit,
                         "num_predict": min(answer_budget, room),
                         "temperature": 0.1 if current_lookup or self.tools.groups else 0.7,
                         "top_p": 0.8,
@@ -782,6 +811,15 @@ class Agent:
                 )
 
             except Exception as e:
+                # Retry the rejected inference only. No tool has run for this step.
+                limit = re.search(r"available context size \((\d+) tokens\)", str(e))
+                if limit and 0 < int(limit[1]) < context_limit:
+                    context_limit = int(limit[1])
+                    step -= 1
+                    replan = not final_step and bool(step_tools) and all(
+                        schema["function"]["name"] == "plan_task" for schema in step_tools
+                    )
+                    continue
                 error = f"Ошибка модели: {type(e).__name__}: {e}"
                 print(f"[LLM ERROR] {error}", flush=True)
                 return self._finish(session, error, file_ops)
@@ -865,6 +903,12 @@ class Agent:
 
                     invalid_streak = 0
 
+                    if when_lookup and name == "web_search" and isinstance(args.get("query"), str):
+                        # Do not silently narrow an open-ended question to an invented calendar day.
+                        if WEB_DATES.search(args["query"]) and not (
+                            WEB_DATES.search(text) or PARTIAL_WEB_DATES.search(text) or CURRENT_REQUEST.search(text)
+                        ):
+                            args["query"] = WEB_DATES.sub("", args["query"]).strip() or text
                     if rate_lookup and name == "fetch_url" and isinstance(args.get("url"), str):
                         try:
                             target = urlsplit(normalize_url(args["url"]))
@@ -889,6 +933,8 @@ class Agent:
                             "workdir", "working folder", tools.WORKDIR.as_posix().casefold(),
                         }:
                             args["path"] = str(desktop_folder)
+                    if desktop_folder and name in FILE_TOOLS | FILE_READS and isinstance(args.get("path"), str):
+                        args["path"] = str(tools.file_path(args["path"], desktop_folder))
                     if name in {"fetch_url", "browser_open"}:
                         url = args.get("url") or args.get("link") or args.get("page")
                         if isinstance(url, str):
@@ -902,7 +948,7 @@ class Agent:
 
                     identity = args
                     if name in FILE_TOOLS | FILE_READS and isinstance(args.get("path"), str):
-                        identity = {**args, "path": str(tools.WORKDIR / args["path"])}
+                        identity = {**args, "path": str(tools.file_path(args["path"], desktop_folder))}
                     call_key = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str))
                     if name == "append_file":
                         append_key = (str(identity.get("path")), tools.fix_escaped_newlines(str(args.get("content"))))
@@ -910,7 +956,7 @@ class Agent:
                     matches_step = target and name == target["tool"] and all(
                         key in args and (args[key] == value or (
                             key == "path" and isinstance(value, str) and isinstance(args[key], str)
-                            and tools.WORKDIR / args[key] == tools.WORKDIR / value
+                            and tools.file_path(args[key], desktop_folder) == tools.file_path(value, desktop_folder)
                         )) for key, value in target.get("args", {}).items()
                     )
                     mutation = name in FILE_TOOLS or name in {
@@ -988,6 +1034,19 @@ class Agent:
                                     page, _, links = fetched.partition("LINKS ON THIS PAGE")
                                     if not usable_evidence([page], min_chars=1):
                                         continue
+                                    if not calendar_excerpt and page.startswith("Structured dates from the page:"):
+                                        entries = []
+                                        for line in page.splitlines()[1:]:
+                                            label, sep, stamp = line.partition(" | startDate: ")
+                                            if not sep:
+                                                break
+                                            day = _web_date(stamp[:10])
+                                            if day and day >= today:
+                                                entries.append(f"{day:%d.%m.%Y} — {label}" + (
+                                                    " · " + stamp.split(" | ", 1)[1] if " | " in stamp else stamp[10:]
+                                                ))
+                                        if entries:
+                                            calendar_excerpt = "\n".join(["В расписании источника:", *entries[:2], candidate])
                                     excerpt = page[:2400] + "\n" + links[:650]
                                     pages_read.append(excerpt)
                                     excerpts.append(f"Fetched source: {candidate}\n{excerpt}")
@@ -1072,6 +1131,7 @@ class Agent:
                                 if not observation.startswith("ACTIVE WINDOW:") or not re.search(pattern, " ".join(observation.split())):
                                     raise ValueError("Pasted text was not visible")
                                 out = f"Paste verified in the resulting screen. The requested text is visible: {literal[:200]}"
+                            needs_input = False
                             observed_screen = observation
                             out += "\nObserved after action:\n" + observation
                         except Exception as exc:
@@ -1116,6 +1176,17 @@ class Agent:
                                 remaining.clear()
                                 plan_finished = True
                         if name == "plan_task":
+                            pending = self.tools.pending_steps
+                            if needs_input and pending and all(item["tool"] in {
+                                "open_app", "switch_window", "screen_read", "list_windows"
+                            } for item in pending):
+                                # Inspection is not input. Keep the model responsible for choosing arguments.
+                                if re.search(r"\b(?:посчитай|вычисли|рассчитай|нажми|press|calculate)\b", text, re.I):
+                                    pending.append({"tool": "press_keys"})
+                            if mixed and save_memory and not remembered and not any(
+                                item["tool"] == "remember" for item in pending
+                            ) and any(item["tool"] in FILE_TOOLS for item in pending):
+                                pending.append({"tool": "remember"})
                             batched_keys = 0
                             if failed_action and (failed_action[0] in REPEATABLE_READS or (
                                 failed_action[0] == "click" and failed_action[1].startswith("Error:")
@@ -1123,7 +1194,8 @@ class Agent:
                                 failed_action = None
                             plan_revision += 1
                             plan_nudged = False
-                            step_limit = max(step_limit, min(MAX_STEPS + 14, step + len(self.tools.pending_steps) + 2))
+                            cap = MAX_STEPS + (24 if mixed else 14)
+                            step_limit = max(step_limit, min(cap, step + len(pending) + 2))
                         if name in {"browser_click", "browser_fill", "browser_open"}:
                             seen_calls = {key for key in seen_calls if not key[0].startswith("browser_")}
                         if name in REPEATABLE_READS:
@@ -1382,16 +1454,24 @@ class Agent:
                         }))
                         page_read = True
                         continue
+                    if calendar_excerpt:
+                        return self._finish(session, calendar_excerpt, file_ops)
                     return self._finish(session, "Не удалось подтвердить актуальные данные по найденным источникам.", file_ops)
 
+            if needs_input and observed_screen and not self.tools.pending_steps:
+                return self._finish(session, "Окно прочитано, но ввод не подтверждён.", file_ops)
             if desktop_task and observed_screen and SCREEN_WORDS.search(text) and not file_ops:
                 # Ignore list indices and background window titles when checking displayed numbers.
                 indices = set(re.findall(r"(?m)^\[(\d+)\]", observed_screen))
                 claims = re.sub(r"\[(\d+)\]", lambda m: "" if m[1] in indices else m[0], content)
                 visible = re.sub(r"(?m)^Other windows:.*$|^\[\d+\]\s*", "", observed_screen)
+                # Accessibility text often contains bidi marks and nonbreaking digit grouping.
+                grouping = r"(?<=\d)[ \u00a0\u202f](?=\d{3}\b)"
+                claims = re.sub(grouping, "", claims.replace("\u200e", ""))
+                visible = re.sub(grouping, "", (visible + "\n" + text).replace("\u200e", ""))
                 numbers = r"\d+(?:[.,]\d+)?"
                 claimed = set(re.findall(numbers, claims.replace(",", ".")))
-                supported = set(re.findall(numbers, (visible + "\n" + text).replace(",", ".")))
+                supported = set(re.findall(numbers, visible.replace(",", ".")))
                 if claimed - supported:
                     return self._finish(session, "Не удалось подтвердить указанные числа по последнему снимку окна.", file_ops)
 

@@ -1005,11 +1005,19 @@ class Desktop:
             if window.pid not in own
         ]
 
-        if not name and self.launched:
+        # Launch is asynchronous even when the caller explicitly names the new app.
+        if self.launched and (not name or _norm(name) == _norm(self.launched)):
             name = self.launched
-            for _ in range(10):
-                if _find(name, usable):
+            process = _norm(name).removesuffix(".exe")
+            for attempt in range(51):
+                # A browser tab with the same title is not the newly launched process.
+                for window in usable:
+                    if _norm(window.proc).removesuffix(".exe") == process:
+                        return window
+                if not IS_MAC and _find(name, usable):
                     break
+                if attempt == 50:
+                    raise LookupError(f"No window for the launched app '{name}' appeared within 5 seconds.")
                 time.sleep(0.1)
                 usable = [w for w in _windows() if w.pid not in own]
         if name:
@@ -1371,8 +1379,17 @@ class Desktop:
         except LookupError as exc:
             return f"Error: {exc}"
 
+        # macOS keyboard layouts can turn Shift+8 into a literal 8.
+        # Use layout-independent numeric keypad operators for arithmetic key sequences.
+        keypad = {"*": 67, "+": 69, "/": 75, "-": 78, "=": 81}
+        numeric_input = IS_MAC and any(len(c) == 1 and c[0].isdigit() for c in parsed) and hasattr(selected, "pid")
         for parts in parsed:
-            if len(parts) > 1:
+            if numeric_input and len(parts) == 1 and parts[0] in keypad:
+                for down in (True, False):
+                    event = Quartz.CGEventCreateKeyboardEvent(None, keypad[parts[0]], down)
+                    Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskNumericPad)
+                    Quartz.CGEventPostToPid(selected.pid, event)
+            elif len(parts) > 1:
                 pyautogui.hotkey(*parts)
             else:
                 pyautogui.press(parts[0])

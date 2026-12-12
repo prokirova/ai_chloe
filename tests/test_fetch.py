@@ -114,3 +114,24 @@ def test_nested_table_cells_keep_their_rows():
         "<tr><td><div>B</div></td><td><p>1</p></td><td><div>89,8007</div></td></tr>"
         "</table></body></html>"
     ).splitlines() == ["A | 1 | 82,7961", "B | 1 | 89,8007"]
+
+
+def test_calendar_orders_upcoming_events_and_ignores_placeholders(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 12, 12, 17, tzinfo=ZoneInfo("Europe/Moscow"))
+    monkeypatch.setattr(tools_module, "local_now", lambda: now)
+    page = tools_module._page_text("""<html><body>
+        <script type="application/ld+json">[
+          {"name":"Past","startDate":"2026-11-01"},
+          {"name":"Seminar","startDate":"2026-12-15"},
+          {"name":"Lecture","startDate":"2026-12-12"},
+          {"name":"Cancelled","startDate":"2026-12-13","eventStatus":"EventCancelled"}
+        ]</script>
+        <div data-start="1797096600000">18:30</div>
+        <div data-start="1797364800000">TBD</div>
+    </body></html>""")
+    assert page.index("Lecture") < page.index("Seminar") < page.index("Past")
+    assert "20:30 Europe/Moscow" in page
+    assert "23:00" not in page and "Cancelled" not in page

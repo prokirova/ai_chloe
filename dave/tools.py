@@ -1,4 +1,5 @@
 """Tools the agent can call. Anything risky asks for confirmation first."""
+import datetime as dt
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import apps, memory
 from .desktop import Desktop
-from .config import BLOCKED, HOME, MAX_TOOL_CHARS, WEB_BLOCKED_DOMAINS, WORKDIR
+from .config import local_now, BLOCKED, HOME, MAX_TOOL_CHARS, WEB_BLOCKED_DOMAINS, WORKDIR
 
 RISKY_CLICK = re.compile(
     r"\b(buy|order|pay|purchase|checkout|submit|send|confirm|book|reserve|delete|apply)\b"
@@ -88,13 +89,7 @@ def _table_row(match):
     return "\n" + " | ".join(values) + "\n"
 
 
-def _page_text(raw_html: str, limit: int = 6500) -> str:
-    """Readable text of a web page: the content, with tables kept as 'a | b | c' rows and menus/footers dropped.
-
-    Plain tag stripping puts a site's whole navigation first, and the 6500-character limit then cuts off the data.
-    """
-    import html as _html
-    structured = []
+def _structured_dates(raw_html):
     for script in re.findall(
         r"""(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""", raw_html
     ):
@@ -110,7 +105,41 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
                 continue
             name, start = record.get("name"), record.get("startDate")
             if isinstance(name, str) and isinstance(start, str) and re.match(r"\d{4}-\d{2}-\d{2}", start):
-                structured.append(f"{name[:180]} | startDate: {start[:40]}")
+                if str(record.get("eventStatus", "")).split("/")[-1] not in {"EventCancelled", "EventPostponed"}:
+                    yield " ".join(name[:180].split()), start[:40]
+
+
+def _page_text(raw_html: str, limit: int = 6500) -> str:
+    """Readable text of a web page: the content, with tables kept as 'a | b | c' rows and menus/footers dropped.
+
+    Plain tag stripping puts a site's whole navigation first, and the 6500-character limit then cuts off the data.
+    """
+    import html as _html
+    structured = []
+    events = set(_structured_dates(raw_html))
+    if events:
+        # Associate visible clocks backed by Unix timestamps with date-only JSON-LD.
+        # Discard placeholders and ambiguous dates instead of guessing a time zone.
+        now = local_now()
+        clocks = {}
+        for stamp, clock in re.findall(
+            r"""data-(?:[\w-]*-)?(?:time|timestamp|date|start|kickoff)=["'](\d{13})["'][^>]*>\s*([012]\d:[0-5]\d)\s*<""", raw_html, re.I
+        ):
+            instant = dt.datetime.fromtimestamp(int(stamp) / 1000, dt.timezone.utc)
+            h, m = map(int, clock.split(":"))
+            offset = h * 60 + m - instant.hour * 60 - instant.minute
+            if h < 24 and -720 <= offset <= 840 and offset % 15 == 0:
+                clocks.setdefault(instant.date().isoformat(), set()).add(instant)
+        from collections import Counter
+        counts = Counter(start[:10] for _, start in events)
+        today = now.date().isoformat()
+        for name, start in sorted(events, key=lambda item: (item[1][:10] < today, item[1], item[0])):
+            line = f"{name} | startDate: {start}"
+            options = clocks.get(start, set())
+            if len(options) == 1 and counts[start] == 1:
+                local = next(iter(options)).astimezone(now.tzinfo)
+                line += f" | {local:%Y-%m-%d %H:%M} {now.tzinfo}"
+            structured.append(line)
     h = re.sub(r"(?is)<(script|style|noscript|svg|iframe|template)\b.*?</\1>|<!--.*?-->", " ", raw_html)
     # Rich pages embed markup in quoted attributes. Leave only the visible content.
     h = re.sub(r"""(?is)<([a-z][\w:-]*)\s+(?:[^>'"]|"[^"]*"|'[^']*')*>""",
@@ -225,11 +254,19 @@ def desktop_path():
     return Path.home() / "Desktop"
 
 
+def file_path(value, base=None):
+    """Resolve relative tool arguments and plan constraints against the same folder."""
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    base = base or WORKDIR
+    if path.parts and ".." not in path.parts and path.parts[0] in {base.name, WORKDIR.name}:
+        path = Path(*path.parts[1:])
+    return base / path
+
+
 def _safe_path(p: str) -> Path:
-    path = Path(p).expanduser()
-    if not path.is_absolute():
-        path = WORKDIR / path
-    path = path.resolve()
+    path = file_path(p).resolve()
     if Path.home() not in path.parents and path != Path.home():
         raise PermissionError("Only paths inside your home folder are allowed.")
     s = str(path)
@@ -488,6 +525,8 @@ class Tools:
         from collections import deque
 
         file = _safe_path(path)
+        if file.suffix.lower() == ".xlsx":
+            return self.read_table(path)
         if tail_lines is not None and (type(tail_lines) is not int or not 1 <= tail_lines <= 200):
             return "Error: tail_lines must be an integer from 1 to 200."
         with file.open(encoding="utf-8-sig", errors="replace") as stream:
@@ -541,7 +580,7 @@ class Tools:
             workbook = load_workbook(
                 p,
                 read_only=True,
-                data_only=True,
+                data_only=False,
             )
 
             try:
@@ -642,11 +681,25 @@ class Tools:
 
             workbook = Workbook()
             worksheet = workbook.active
+            from openpyxl.styles import Font, PatternFill, Alignment
+            from openpyxl.utils import get_column_letter
             worksheet.append(columns)
+            worksheet.freeze_panes = "A2"
+            for cell in worksheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="234565")
+            for i, title in enumerate(columns, 1):
+                width = max([len(title), *(len(str(row[i-1])) for row in rows[:200])])
+                worksheet.column_dimensions[get_column_letter(i)].width = min(65, max(14, width + 4))
 
             for row in rows:
                 worksheet.append([_cell(v) for v in row])
 
+            worksheet.auto_filter.ref = worksheet.dimensions
+            alignment = Alignment(vertical="center", wrap_text=True)
+            for row in worksheet:
+                for cell in row:
+                    cell.alignment = alignment
             _save_workbook(workbook, p, worksheet, dict(min_row=1, max_row=len(rows) + 1,
                                                         min_col=1, max_col=len(columns)))
             workbook.close()
@@ -1330,7 +1383,7 @@ SCHEMAS = [
         "write_table",
         "Create or overwrite a CSV or XLSX table. Overwriting requires confirmation. "
         "Pass columns as a list of strings and rows as a list of lists. "
-        "Every row must contain exactly one value per column.",
+        "XLSX headers are automatically bold. Include formulas directly in rows e.g. =B2*C2. Every row must contain exactly one value per column.",
         {
             "path": "Output CSV or XLSX file path",
             "columns": {

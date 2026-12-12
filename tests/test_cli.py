@@ -53,3 +53,13 @@ def test_ctrl_c_at_prompt_cancels_input_and_stays_in_chat(monkeypatch):
     monkeypatch.setattr(builtins, "input", read)
     cli.main()
     assert agent.requests == ["привет"]
+
+
+@pytest.mark.parametrize("lines", [["quit"], [" /QUIT "], ["/multi", "x", "quit"]])
+def test_quit_first_time(monkeypatch, lines):
+    assert run_cli(monkeypatch, lines) == []
+
+
+def test_quit_during_confirmation(monkeypatch):
+    monkeypatch.setattr(FakeAgent, "run", lambda self, text, session, confirm: confirm("overwrite?"))
+    assert run_cli(monkeypatch, ["request", "/quit"]) == []

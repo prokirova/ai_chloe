@@ -402,3 +402,36 @@ def test_final_step_not_used_before_any_tool_call(env, monkeypatch):
     monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
     assert env.agent.run("привет", env.session) == "Привет!"
     assert seen[0]  # a plain chat still gets its tools on the first step
+
+
+def test_invalid_relative_day_falls_back_to_retrieved_schedule(env, monkeypatch):
+    monkeypatch.setattr(agent_mod, "local_now", lambda: NS(date=lambda: date(2026, 12, 12)))
+    url = "https://example.org/schedule"
+    monkeypatch.setattr(env.tools, "web_search", lambda query: "Schedule\n" + url)
+    monkeypatch.setattr(env.tools, "fetch_url", lambda **kw:
+                        "Structured dates from the page:\nLecture | startDate: 2026-12-12")
+    wrong = reply("Завтра, 12 декабря 2026, в 15:30")
+    steps = iter([reply("", [call("web_search", query="Lecture")]), wrong, wrong])
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kw: next(steps)))
+    result = env.agent.run("Когда лекция?", env.session)
+    assert "Lecture" in result and "12.12.2026" in result and url in result
+    assert "Завтра" not in result and "15:30" not in result
+
+
+def test_smaller_server_window_retries_inference_without_repeating_write(env, monkeypatch):
+    monkeypatch.setattr(agent_mod, "NUM_CTX", 32768)
+    attempts = []
+
+    def chat(**kw):
+        attempts.append(kw["options"]["num_ctx"])
+        if len(attempts) == 1:
+            return reply("", [call("append_file", path="test.txt", content="once")])
+        if len(attempts) == 2:
+            raise ValueError("request exceeds the available context size (16384 tokens)")
+        return reply("Готово")
+
+    (env.workspace / "test.txt").write_text("")
+    monkeypatch.setattr(llm, "ollama", NS(chat=chat))
+    env.agent.run("Допиши once в test.txt", env.session)
+    assert attempts == [32768, 32768, 16384]
+    assert (env.workspace / "test.txt").read_text() == "once"

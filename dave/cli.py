@@ -3,8 +3,19 @@ from .agent import Agent
 from .answers import is_yes
 
 
+class QuitRequested(BaseException):
+    pass
+
+
+def read_input(prompt):
+    line = memory.clean(input(prompt))
+    if line.strip().casefold() in {"quit", "/quit"}:
+        raise QuitRequested
+    return line
+
+
 def confirm(q):
-    ans = input(f"\n⚠️  {q}\n   Allow? [y/N] ")
+    ans = read_input(f"\n⚠️  {q}\n   Allow? [y/N] ")
     ok = is_yes(ans)
     if not ok:
         print(f"   (got {ans!r} - treated as NO. Type y or yes to allow)")
@@ -12,11 +23,18 @@ def confirm(q):
 
 
 def main():
+    try:
+        _loop()
+    except QuitRequested:
+        return
+
+
+def _loop():
     agent = Agent()
     print("D.A.V.E. (local). Commands: /new  /facts  /forget <id>  /multi  /quit")
     while True:
         try:
-            text = memory.clean(input("\nyou > ")).strip()
+            text = read_input("\nyou > ").strip()
         except KeyboardInterrupt:
             print("\nВвод отменён. Для выхода введи /quit.")
             continue
@@ -24,13 +42,11 @@ def main():
             break
         if not text:
             continue
-        if text == "/quit":
-            break
         if text == "/multi":  # several lines as ONE request; finish with /send (or /cancel)
             lines = []
             while True:
                 try:
-                    line = memory.clean(input("... "))
+                    line = read_input("... ")
                 except (EOFError, KeyboardInterrupt):
                     lines = []
                     break
