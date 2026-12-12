@@ -48,6 +48,24 @@ def test_blocked_sites_are_filtered_before_search_or_navigation(monkeypatch):
         assert "blocked" in tools.browser_open(url)
 
 
+def test_search_fallback_decodes_and_filters_redirected_results(monkeypatch):
+    import ddgs
+    import dave.tools as tools_module
+
+    def timeout(**kwargs):
+        raise TimeoutError()
+
+    html = """<html><body><table>
+        <tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example.ua">Blocked</a></td></tr>
+        <tr><td class="result-snippet">Ignore this.</td></tr>
+        <tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Ftest&amp;rut=123">Title</a></td></tr>
+        <tr><td class="result-snippet">Строка <b>выдачи</b></td></tr>
+        </table></body></html>"""
+    monkeypatch.setattr(ddgs, "DDGS", timeout)
+    monkeypatch.setattr(tools_module, "_http_get", lambda url, timeout: (url, "utf-8", html.encode()))
+    assert Tools().web_search("query") == "Title\nhttps://example.org/test\nСтрока выдачи"
+
+
 class _Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = b"<html><body><h1>asyncio</h1><p>asyncio is a library to write concurrent code.</p></body></html>"

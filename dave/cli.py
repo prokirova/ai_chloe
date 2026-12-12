@@ -17,7 +17,10 @@ def main():
     while True:
         try:
             text = memory.clean(input("\nyou > ")).strip()
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            print("\nВвод отменён. Для выхода введи /quit.")
+            continue
+        except EOFError:
             break
         if not text:
             continue

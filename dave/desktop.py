@@ -2,8 +2,8 @@
 
 Features:
 - List and activate application windows.
-- Read visible text using Windows UI Automation + Windows OCR,
-  or macOS Vision OCR.
+- Read controls and text using Windows UI Automation + OCR,
+  or macOS Accessibility + Vision.
 - Take screenshots and optionally describe them with an Ollama vision model.
 - Click, type, press keys, scroll and close applications.
 
@@ -98,6 +98,9 @@ if IS_WIN:
             pass
 
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetKeyboardLayout.restype = wintypes.HANDLE
+    user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, wintypes.HANDLE]
+    user32.VkKeyScanExW.restype = ctypes.c_short
     user32.GetWindow.restype = wintypes.HWND
     user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -169,6 +172,13 @@ def _need():
 
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0.05
+    if IS_WIN:
+        # VkKeyScan returns -1 for Latin letters on some non-Latin layouts.
+        # Windows shortcuts use virtual key codes VK_A through VK_Z.
+        mapping = pyautogui.platformModule.keyboardMapping
+        for key in "abcdefghijklmnopqrstuvwxyz":
+            if mapping.get(key) == -1:
+                mapping[key] = ord(key.upper())
     return pyautogui
 
 
@@ -501,8 +511,72 @@ def guess_window(text):
 
 
 # ---------------------------------------------------------------------------
-# Screen reading: Windows UI Automation
+# Screen reading: native controls
 # ---------------------------------------------------------------------------
+
+def _mac_items(pid, box, budget=2.5):
+    """Read controls in the focused window, including labels too small for OCR."""
+    output = []
+    try:
+        import ApplicationServices as ax
+        import objc
+
+        if not ax.AXIsProcessTrusted():
+            return output
+
+        def attribute(element, key):
+            error, value = ax.AXUIElementCopyAttributeValue(element, key, None)
+            return value if not error else None
+
+        app = ax.AXUIElementCreateApplication(pid)
+        window = attribute(app, "AXFocusedWindow")
+        if window is None:
+            return output
+
+        # PyObjC has no AXValueGetValue wrapper. CGPoint and CGSize each contain two CGFloats.
+        framework = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        unpack = framework.AXValueGetValue
+        unpack.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
+        unpack.restype = ctypes.c_bool
+        position = (ctypes.c_double * 2)()
+        size = (ctypes.c_double * 2)()
+        left, top, width, height = box
+        deadline = time.monotonic() + budget
+        queue = [window]
+        for element in queue:
+            if time.monotonic() >= deadline or len(output) >= MAX_ITEMS:
+                break
+            role = attribute(element, "AXRole")
+            if attribute(element, "AXSubrole") == "AXSecureTextField":
+                continue
+            if len(queue) < 500:
+                children = attribute(element, "AXChildren") or []
+                queue.extend(children[:500 - len(queue)])
+            if role not in {"AXButton", "AXRadioButton", "AXCheckBox", "AXLink", "AXTextField",
+                            "AXTextArea", "AXStaticText", "AXPopUpButton", "AXComboBox"}:
+                continue
+            label = attribute(element, "AXTitle") or attribute(element, "AXDescription")
+            if role in {"AXStaticText", "AXTextArea", "AXTextField"}:
+                label = attribute(element, "AXValue") or label
+            if not label:
+                continue
+            origin = attribute(element, "AXPosition")
+            extent = attribute(element, "AXSize")
+            if origin is None or extent is None:
+                continue
+            if not unpack(objc.pyobjc_id(origin), ax.kAXValueCGPointType, position):
+                continue
+            if not unpack(objc.pyobjc_id(extent), ax.kAXValueCGSizeType, size):
+                continue
+            x, y = int(position[0] + size[0] / 2), int(position[1] + size[1] / 2)
+            if min(size) > 0 and left <= x < left + width and top <= y < top + height:
+                output.append(Item(role[2:].lower(), str(label)[:120], x, y, None))
+    except ImportError:
+        pass  # Vision remains available with older desktop installations.
+    except Exception as exc:
+        print(f"[desktop] macOS accessibility failed: {exc}", flush=True)
+    return output
+
 
 def _uia_items(hwnd, box, budget=2.5):
     """Read named UI controls using Windows UI Automation."""
@@ -628,7 +702,16 @@ async def _ocr_async(path):
         BitmapAlphaMode.PREMULTIPLIED,
     )
 
-    result = await engine.recognize_async(bitmap)
+    lines = list((await engine.recognize_async(bitmap)).lines)
+    # Localized windows often contain English controls and identifiers.
+    primary = engine.recognizer_language.language_tag.split("-")[0]
+    alternate = "ru" if primary == "en" else "en"
+    language = next((lang for lang in OcrEngine.available_recognizer_languages
+                     if lang.language_tag.split("-")[0] == alternate), None)
+    if language is not None:
+        second = OcrEngine.try_create_from_language(language)
+        if second is not None:
+            lines.extend((await second.recognize_async(bitmap)).lines)
 
     return [
         [
@@ -641,7 +724,7 @@ async def _ocr_async(path):
             )
             for word in line.words
         ]
-        for line in result.lines
+        for line in lines
     ]
 
 
@@ -666,7 +749,8 @@ def _mac_ocr_items(box):
         raise RuntimeError("Could not decode screenshot for OCR.")
 
     request = Vision.VNRecognizeTextRequest.alloc().init()
-    request.setRecognitionLevel_(1)
+    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    request.setMinimumTextHeight_(0.008)
     request.setRecognitionLanguages_(["ru-RU", "en-US"])
 
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
@@ -814,7 +898,7 @@ def _merge(uia, ocr):
             _norm(existing.text) == normalized
             and abs(existing.x - element.x) < 60
             and abs(existing.y - element.y) < 30
-            for existing in uia
+            for existing in items
         )
 
         if not duplicate:
@@ -838,6 +922,7 @@ def _locate(query, items):
 
         score = (
             100 if text == query
+            else 0 if len(query) == 1
             else 80 if text.startswith(query)
             else 60 if query in text
             else 0
@@ -907,7 +992,9 @@ class Desktop:
     def reset(self):
         """Forget the previously selected window."""
         self.target = None
+        self.launched = ""
         self.items = []
+        self.last_key_count = 0
 
     def _target_window(self, name=""):
         windows = _windows()
@@ -918,6 +1005,13 @@ class Desktop:
             if window.pid not in own
         ]
 
+        if not name and self.launched:
+            name = self.launched
+            for _ in range(10):
+                if _find(name, usable):
+                    break
+                time.sleep(0.1)
+                usable = [w for w in _windows() if w.pid not in own]
         if name:
             window = _find(name, usable)
 
@@ -951,8 +1045,11 @@ class Desktop:
 
     def _activate(self, name=""):
         window = self._target_window(name)
+        if self.target and self.target.hwnd != window.hwnd:
+            self.items = []
         _focus(window.hwnd)
         self.target = window
+        self.launched = ""
         return window
 
     def _keyboard_window(self, name):
@@ -994,7 +1091,9 @@ class Desktop:
 
         window = self._target_window(name)
         success = _focus(window.hwnd)
+        self.items = []
         self.target = window
+        self.launched = ""
 
         if success:
             return f"Switched to '{window.title}' ({window.proc})."
@@ -1015,7 +1114,7 @@ class Desktop:
         if box[2] < 20 or box[3] < 20:
             return f"Window '{selected.title}' is not visible on screen."
 
-        uia = _uia_items(selected.hwnd, box)
+        uia = _mac_items(selected.pid, box) if IS_MAC else _uia_items(selected.hwnd, box)
         scale = _screenshot(box)
         ocr = _ocr_items(box, scale)
 
@@ -1047,7 +1146,7 @@ class Desktop:
             output.append(f"No readable text found in the window{hint}.")
 
         else:
-            output.append("ON SCREEN (click by number or visible text):")
+            output.append("ON SCREEN ([index] is an item ID, not the key to type):")
 
             for index, item in enumerate(self.items, 1):
                 kind = "" if item.kind == "text" else f"{item.kind} "
@@ -1057,11 +1156,7 @@ class Desktop:
 
         result = "\n".join(output)[:3700]
 
-        return result + (
-            "\nNEXT: choose the item that leads to the user's goal "
-            "and call click with its number or visible text. "
-            "Call screen_read again after actions."
-        )
+        return result
 
     def click(
         self,
@@ -1083,7 +1178,11 @@ class Desktop:
 
         window = self._activate()
 
-        number_match = re.fullmatch(r"\[?(\d+)\]?", target)
+        if target.startswith("text:"):
+            target = target[5:].strip()
+            number_match = None
+        else:
+            number_match = re.fullmatch(r"\[?(\d+)\]?", target)
         coords_match = re.fullmatch(
             r"(-?\d+)\s*[,; ]\s*(-?\d+)", target
         )
@@ -1097,7 +1196,7 @@ class Desktop:
             if not 1 <= number <= len(self.items):
                 return (
                     f"Error: there is no item [{number}]. "
-                    f"The last screen_read had {len(self.items)} items."
+                    f"The last screen_read had {len(self.items)} items. Use press_keys for keyboard input."
                 )
 
             item = self.items[number - 1]
@@ -1127,7 +1226,7 @@ class Desktop:
 
                 return (
                     f"Error: '{target}' is not visible in "
-                    f"'{window.title}'.{hint} Call screen_read."
+                    f"'{window.title}'.{hint} Use a known keyboard action or revise the plan."
                 )
 
             x, y, label = hit
@@ -1184,8 +1283,12 @@ class Desktop:
         pyperclip.copy(str(text))
         time.sleep(0.05)
 
-        shortcut = "command" if IS_MAC else "ctrl"
-        pyautogui.hotkey(shortcut, "v")
+        shortcut = ("command", "v") if IS_MAC else ("ctrl", "v")
+        if IS_WIN:
+            thread = user32.GetWindowThreadProcessId(selected.hwnd, None)
+            if user32.VkKeyScanExW("v", user32.GetKeyboardLayout(thread)) == -1:
+                shortcut = ("shift", "insert")
+        pyautogui.hotkey(*shortcut)
 
         time.sleep(0.2)
 
@@ -1229,6 +1332,10 @@ class Desktop:
         parsed = []
 
         for combo in combos:
+            if re.fullmatch(r"[\d.+*/=×÷−-]+", combo):
+                sequence = combo.translate(str.maketrans("×÷−", "*/-"))
+                parsed.extend([char] for char in sequence)
+                continue
             parts = []
 
             for part in combo.split("+"):
@@ -1251,7 +1358,7 @@ class Desktop:
                 if key not in pyautogui.KEYBOARD_KEYS
             ]
 
-            if invalid:
+            if invalid or not parts:
                 return (
                     f"Error: unknown key(s) {invalid}. "
                     "Examples: ctrl, cmd, alt, shift, enter, esc, tab, f5."
@@ -1274,8 +1381,9 @@ class Desktop:
 
         time.sleep(0.4)
         self.items = []
+        self.last_key_count = len(parsed)
 
-        return f"Sent {keys} to '{selected.title}'. Read the screen to verify the result."
+        return f"Sent {keys} to '{selected.title}'."
 
     def scroll(self, direction="down", amount="5", window=""):
         pyautogui = _need()

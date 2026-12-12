@@ -74,6 +74,13 @@ def test_short_page_keeps_all_its_text(env, monkeypatch):
     assert "Да" in out and "Привет" in out
 
 
+def test_embedded_markup_in_attributes_does_not_leak_into_results(env, monkeypatch):
+    page = """<html><body><div data-meta='{"html":"<ref>hidden citation</ref>"}'>
+        <p>Visible description</p></div></body></html>"""
+    serve(monkeypatch, page.encode())
+    assert env.tools.fetch_url("https://example.org/") == "Visible description"
+
+
 def test_xml_and_json_are_returned_as_text(env, monkeypatch):
     serve(monkeypatch, b'<?xml version="1.0"?><R><V><Code>USD</Code><Value>83,79</Value></V></R>')
     assert "USD" in env.tools.fetch_url("https://example.org/d.xml") and "83,79" in env.tools.fetch_url("https://example.org/d.xml")
@@ -290,6 +297,23 @@ def test_page_read_falls_back_to_browser_in_one_model_step(env, monkeypatch, fet
     assert opened == [url]
     assert len(requests) == 2
     assert "83,79" in answer and "91,04" in answer
+
+
+def test_page_read_keeps_requested_term_when_context_is_short(env, monkeypatch):
+    url = "https://example.org/manual"
+    page = "Introduction\n" * 300 + "widget converts text into a list.\n" + "Appendix\n" * 200
+    monkeypatch.setattr(agent_mod, "MAX_TOOL_CHARS", 400)
+    monkeypatch.setattr(env.tools, "fetch_url", lambda url: page)
+
+    def fake_chat(**request):
+        if request["tools"]:
+            return reply("", [call("fetch_url", url=url)])
+        evidence = next(m["content"] for m in request["messages"] if m["role"] == "tool")
+        assert "widget converts text into a list." in evidence
+        return reply("Преобразует текст в список.")
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    assert "список" in env.agent.run(f"Прочитай {url} и объясни Widget.", env.session)
 
 
 def test_page_read_respects_request_without_browser(env, monkeypatch):

@@ -98,7 +98,7 @@ def test_declined_save_is_not_nagged_again(env):
     answer = env.agent.run(TASK + " Сначала попроси подтверждение.", env.session, confirm=lambda q: False)
 
     assert "Запись отменена" in answer
-    assert len(env.seen) == 2          # no extra nudge round after an explicit refusal
+    assert len(env.seen) == 1          # no model round after an explicit refusal
 
 
 def test_request_without_a_file_name_is_untouched(env):

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from itertools import zip_longest
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import apps, memory
 from .desktop import Desktop
@@ -112,6 +112,9 @@ def _page_text(raw_html: str, limit: int = 6500) -> str:
             if isinstance(name, str) and isinstance(start, str) and re.match(r"\d{4}-\d{2}-\d{2}", start):
                 structured.append(f"{name[:180]} | startDate: {start[:40]}")
     h = re.sub(r"(?is)<(script|style|noscript|svg|iframe|template)\b.*?</\1>|<!--.*?-->", " ", raw_html)
+    # Rich pages embed markup in quoted attributes. Leave only the visible content.
+    h = re.sub(r"""(?is)<([a-z][\w:-]*)\s+(?:[^>'"]|"[^"]*"|'[^']*')*>""",
+               lambda m: m[0] if m[1].lower() == "time" else f"<{m[1]}>", h)
     if "<html" not in h[:3000].lower() and "<body" not in h[:3000].lower():
         return re.sub(r"\s+", " ", _html.unescape(re.sub(r"(?s)<[^>]+>", " ", h))).strip()  # XML and other non-pages
     m = re.search(r"(?is)<(main|article)\b[^>]*>(.*)</\1>", h)
@@ -206,6 +209,20 @@ def fix_escaped_newlines(text: str) -> str:
     if "\\n" in text and "\n" not in text:
         return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
     return text
+
+
+def desktop_path():
+    """Use the OS desktop location, including redirected Windows folders."""
+    if os.name == "nt":
+        import winreg
+        try:
+            key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as folders:
+                location, _ = winreg.QueryValueEx(folders, "Desktop")
+            return Path(os.path.expandvars(location))
+        except OSError:
+            pass
+    return Path.home() / "Desktop"
 
 
 def _safe_path(p: str) -> Path:
@@ -461,7 +478,11 @@ class Tools:
         p = _safe_path(path)
         if not p.exists():
             return f"Error: {p} does not exist. The working folder is {WORKDIR}."
-        return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())[:200]) or "(empty)"
+        entries = sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())
+        listing = "\n".join(entries[:200]) or "(empty)"
+        if len(entries) > 200:
+            listing += f"\n[showing 200 of {len(entries)} entries]"
+        return f"Directory: {p}\n{listing}"
 
     def read_file(self, path, tail_lines=None):
         from collections import deque
@@ -1051,22 +1072,39 @@ class Tools:
     # ---- web ----
     def web_search(self, query=None, **kw):
         query = query or kw.get("q") or kw.get("text")
-        if not query:
+        if not isinstance(query, str) or not query.strip():
             return "Error: web_search needs 'query'."
         from ddgs import DDGS
-        try:
-            res = DDGS(timeout=8).text(query, max_results=10, backend="auto")
-            results = [
-                f"{r['title']}\n{r['href']}\n{r['body']}"
-                for r in res or []
-                if re.match(r"https?://[^/\s?#]+", r.get("href") or "", re.I)
-                and not _web_url_blocked(r["href"])
-            ]
+        from lxml import html
+
+        for backend in ("duckduckgo,brave", "lite"):
+            try:
+                if backend == "lite":
+                    url = "https://lite.duckduckgo.com/lite/?" + urlencode({"q": query})
+                    _, charset, body = _http_get(url, timeout=5)
+                    page = html.fromstring(_decode(body, charset))
+                    res = []
+                    for link in page.xpath('//a[@class="result-link"][@href]'):
+                        snippet = link.xpath('following::td[@class="result-snippet"][1]')
+                        res.append({"title": link.text_content(), "href": link.get("href"),
+                                    "body": snippet[0].text_content() if snippet else ""})
+                else:
+                    res = DDGS(timeout=4).text(query, max_results=10, backend=backend)
+            except Exception as exc:
+                detail = type(exc).__name__
+                continue
+            results = []
+            for result in res or []:
+                url = result.get("href") or ""
+                if re.match(r"^(?:https?:)?//(?:\w+\.)?duckduckgo\.com/l/\?", url, re.I):
+                    url = parse_qs(urlsplit(url).query).get("uddg", [""])[0]
+                if re.fullmatch(r"https?://[^/\s?#]+[^\s]*", url, re.I) and not _web_url_blocked(url):
+                    title = " ".join((result.get("title") or url).split())
+                    snippet = " ".join((result.get("body") or "").split())
+                    results.append(f"{title}\n{url}\n{snippet[:500]}")
             if results:
                 return "\n\n".join(results[:6])
             detail = "no permitted results"
-        except Exception as e:
-            detail = str(e)[:100]
         return (
             f"SEARCH FAILED ({detail}). Use a known official source URL if available. Do not guess a path. "
             "Report missing evidence instead of answering from memory."
@@ -1119,7 +1157,11 @@ class Tools:
         name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
         if name and self.require_confirmation and not self.sending and not self.confirm(f"Open '{name}'?"):
             return "User declined. App was not opened."
-        return apps.open_app(name)
+        result = apps.open_app(name)
+        if result.startswith("Opened app:"):
+            self.desktop.reset()
+            self.desktop.launched = result.removeprefix("Opened app:").strip().rstrip(".")
+        return result
 
     def list_apps(self, filter="", **kw):
         return apps.list_apps(filter or kw.get("query") or kw.get("name") or "")
@@ -1383,12 +1425,12 @@ SCHEMAS = [
     _t("close_app", "Close a program (like pressing its X). force=true quits it completely (asks the user).",
        {"name": "App or window name", "force": "true or false (default false)"}, ["name"]),
     _t("click", "Click on the screen in the current app window.",
-       {"target": "Item number from screen_read (e.g. '7'), the visible text (e.g. 'Library'), or 'x,y'",
+       {"target": "Visible item ID like '[7]', exact label like 'Library' or 'text:7', or 'x,y'",
         "button": "left (default) or right", "double": "true for double-click"}, ["target"]),
-    _t("type_text", "Type text into the focused field of the current app window (click the field first).",
+    _t("type_text", "Paste literal text into the focused field in the target window. Returns the resulting screen.",
        {"text": "Text to type", "enter": "true to press Enter after typing",
         "window": "Optional window/app name"}, ["text"]),
-    _t("press_keys", "Press keys or shortcuts in the current app window, e.g. 'ctrl+t', 'alt+f4', 'enter', 'tab tab enter'.",
+    _t("press_keys", "Send key sequences like 'tab 123 enter' or shortcuts like 'cmd+a'. Use type_text for literal text.",
        {"keys": "Keys", "window": "Optional window/app name"}, ["keys"]),
     _t("scroll", "Scroll the current app window.", {"direction": "up or down", "amount": "Wheel steps, default 5",
        "window": "Optional window/app name"}, []),

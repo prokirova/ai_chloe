@@ -9,6 +9,7 @@ psutil
 # macOS: window management, accessibility and OCR
 pyobjc-framework-Quartz; sys_platform == "darwin"
 pyobjc-framework-Cocoa; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices; sys_platform == "darwin"
 pyobjc-framework-Vision; sys_platform == "darwin"
 
 # Windows: UI Automation and built-in OCR

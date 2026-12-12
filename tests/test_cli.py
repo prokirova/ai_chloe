@@ -37,3 +37,19 @@ def test_multi_can_be_cancelled(monkeypatch):
 
 def test_single_line_still_works(monkeypatch):
     assert run_cli(monkeypatch, ["привет", "/quit"]) == ["привет"]
+
+
+def test_ctrl_c_at_prompt_cancels_input_and_stays_in_chat(monkeypatch):
+    agent = FakeAgent()
+    monkeypatch.setattr(cli, "Agent", lambda: agent)
+    commands = iter([None, "привет", "/quit"])
+
+    def read(prompt):
+        command = next(commands)
+        if command is None:
+            raise KeyboardInterrupt
+        return command
+
+    monkeypatch.setattr(builtins, "input", read)
+    cli.main()
+    assert agent.requests == ["привет"]

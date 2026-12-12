@@ -125,10 +125,11 @@ def test_desktop_send_through_enter_respects_refusal(env, monkeypatch, use_enter
         prompts.append(question)
         return False
 
-    env.agent.run("Отправь текст через Enter, но сначала спроси разрешения.", env.session, confirm=deny)
+    answer = env.agent.run("Отправь текст через Enter, но сначала спроси разрешения.", env.session, confirm=deny)
 
     assert len(prompts) == 1
-    assert "User declined" in last_tool_result(seen[-1])
+    assert len(seen) == 1
+    assert answer == "Действие отменено."
 
 
 def test_write_is_executed(env, monkeypatch):
@@ -142,12 +143,18 @@ def test_write_is_executed(env, monkeypatch):
 
 
 def test_declined_write_changes_nothing(env, monkeypatch):
-    seen = script(monkeypatch, reply("", [call("write_file", path="a.txt", content="hi")]), reply("Отменено."))
+    seen = script(monkeypatch, reply("Даете разрешение?"), reply(calls=[
+        call("write_file", path="a.txt", content="hi"),
+        call("write_file", path="b.txt", content="other"),
+    ]))
+    prompts = []
 
-    env.agent.run("Create a.txt, but ask for permission first", env.session, confirm=lambda q: False)
+    answer = env.agent.run("Create a.txt, but ask for permission first", env.session, confirm=prompts.append)
 
+    assert len(prompts) == 1 and "a.txt" in prompts[0]
     assert not (env.workspace / "a.txt").exists()
-    assert "declined" in last_tool_result(seen[-1]).lower()
+    assert not (env.workspace / "b.txt").exists()
+    assert len(seen) == 2 and "Запись отменена" in answer and "?" not in answer
 
 
 def test_false_success_claim_is_nudged_into_a_real_tool_call(env, monkeypatch):
@@ -251,6 +258,26 @@ def test_tool_selection_expands_and_resets(env, monkeypatch):
     assert "write_cell" in expanded and "run_shell" not in expanded
     assert "EXCEL /" in requests[1]["messages"][0]["content"]
     assert estimate(requests[0]["messages"], requests[0]["tools"]) < estimate([{"content": SYSTEM}], SCHEMAS) / 2
+
+
+def test_plan_schema_matches_task_without_changing_shared_tools(env, monkeypatch):
+    requests = []
+
+    def fake_chat(**request):
+        requests.append(request)
+        return reply("ok")
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=fake_chat))
+    env.agent.run("Сначала прочитай файл a.txt, затем b.txt", env.session)
+    env.agent.run("Сначала найди в переписке код, затем сравни его с b.txt", env.session)
+    choices = []
+    for schemas in (requests[0]["tools"], requests[1]["tools"], SCHEMAS):
+        plan = next(s["function"] for s in schemas if s["function"]["name"] == "plan_task")
+        steps = plan["parameters"]["properties"]["steps"]
+        choices.append(set(steps["items"]["properties"]["tool"]["enum"]))
+    assert choices[0] == tools_module.TOOL_GROUPS["files"]
+    assert "recall" in choices[1] and "remember" not in choices[1]
+    assert choices[2] == set(tools_module.ACTIONS)
 
 
 def test_verified_plan_orders_writes_and_reads(env, monkeypatch):
@@ -367,6 +394,39 @@ def test_paste_requires_visible_result(env, monkeypatch):
     assert "Unverified" in answer and "Готово" not in answer
 
 
+def test_paste_rechecks_ambiguous_ocr_without_retyping(env, monkeypatch):
+    typed = []
+    screens = iter(["ACTIVE WINDOW: Editor\n[7] 'ABC421'", "ACTIVE WINDOW: Editor\n[7] 'ABC42'"])
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: None)
+    monkeypatch.setattr(env.agent.tools, "type_text", lambda text: typed.append(text) or "Sent paste shortcut")
+    monkeypatch.setattr(env.agent.tools, "screen_read", lambda: next(screens))
+    script(monkeypatch, reply(calls=[call("type_text", text="ABC42", enter="true")]), reply("На позиции [7], текст ABC42."))
+    answer = env.agent.run("В окно введи ABC42 и проверь на экране", env.session)
+    assert typed == ["ABC42"]
+    assert answer == "На позиции [7], текст ABC42."
+
+
+@pytest.mark.parametrize("keycode, expected", [(-1, ("shift", "insert")), (86, ("ctrl", "v"))])
+def test_windows_paste_uses_target_keyboard_layout(monkeypatch, keycode, expected):
+    import sys
+    from dave import desktop
+
+    keys, clipboard = [], []
+    monkeypatch.setattr(desktop, "IS_WIN", True)
+    monkeypatch.setattr(desktop, "IS_MAC", False)
+    monkeypatch.setattr(desktop, "user32", NS(
+        GetWindowThreadProcessId=lambda hwnd, _: hwnd, GetKeyboardLayout=lambda thread: thread,
+        VkKeyScanExW=lambda key, layout: keycode if key == "v" and layout == 123 else None,
+    ), raising=False)
+    monkeypatch.setattr(desktop, "_need", lambda: NS(hotkey=lambda *args: keys.append(args)))
+    monkeypatch.setattr(desktop.time, "sleep", lambda _: None)
+    monkeypatch.setitem(sys.modules, "pyperclip", NS(copy=clipboard.append, paste=lambda: "old"))
+    window = desktop.Desktop()
+    monkeypatch.setattr(window, "_keyboard_window", lambda name: NS(hwnd=123, title=name))
+    window.type_text("Пример", window="Editor")
+    assert keys == [expected] and clipboard == ["Пример", "old"]
+
+
 def test_recall_is_scoped_and_survives_new_agent(env):
     memory.add(env.session, "user", "Введение. " * 500 + "Маяк-499: архив" + "Примечания. " * 500)
     memory.add(env.session + "-other", "user", "Маяк-499: чужой чат")
@@ -417,6 +477,7 @@ def test_local_context_keeps_tools_for_requested_group(env, monkeypatch, questio
     env.agent.run(question, env.session)
     request = requests[0]
     assert required in {schema["function"]["name"] for schema in request["tools"]}
+    assert "recall" not in {schema["function"]["name"] for schema in request["tools"]}
     assert estimate(request["messages"], request["tools"]) + request["options"]["num_predict"] < 8192
 
 
@@ -473,3 +534,147 @@ def test_memory_claim_requires_a_successful_call(env, monkeypatch):
     finally:
         for key in ids:
             memory.forget(key)
+
+
+@pytest.mark.parametrize("path", [".", "../Desktop", "~/Desktop"])
+def test_listing_desktop_uses_the_os_directory(env, monkeypatch, path):
+    desktop = env.workspace.parent / "redirected"
+    desktop.mkdir()
+    (desktop / "real.txt").touch()
+    (env.workspace / "wrong.txt").touch()
+    monkeypatch.setattr(tools_module, "desktop_path", lambda: desktop)
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: pytest.fail("Unexpected screen capture"))
+    seen = script(monkeypatch, reply(calls=[call("list_dir", path=path)]), reply("real.txt"))
+    env.agent.run("Посмотри, какие файлы находятся на рабочем столе.", env.session)
+    result = last_tool_result(seen[1])
+    assert str(desktop) in result and "real.txt" in result and "wrong.txt" not in result
+
+
+def test_research_does_not_capture_desktop_or_retry_a_missing_page(env, monkeypatch):
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: pytest.fail("Unexpected screen capture"))
+    monkeypatch.setattr(env.agent.tools, "browser_open", lambda url: pytest.fail("Repeated HTTP 404"))
+    monkeypatch.setattr(env.agent.tools, "web_search", lambda query: "SEARCH FAILED (timeout)")
+    urls = ["https://example.org/missing", "https://example.org/one", "https://example.org/two"]
+    results = iter(["Error: HTTPError: HTTP Error 404: Not Found", "source one", "source two"])
+    monkeypatch.setattr(env.agent.tools, "fetch_url", lambda url: next(results))
+    responses = iter([
+        reply(calls=[call("web_search", query="test")]),
+        reply(calls=[call("fetch_url", url=urls[0])]),
+        reply(calls=[call("browser_open", url=urls[0])]),
+        reply(calls=[call("fetch_url", url=urls[1])]),
+        reply(calls=[call("fetch_url", url=urls[2])]),
+        reply("source one, source two"),
+    ])
+
+    def chat(**kw):
+        names = {s["function"]["name"] for s in kw["tools"] or []}
+        assert names and names <= agent_mod.WEB_READ_TOOLS
+        return next(responses)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=chat))
+    answer = env.agent.run("Найди в интернете два языка программирования и области их применения.", env.session)
+    assert answer == "source one, source two"
+
+
+def test_text_tool_markup_is_never_displayed_or_executed(env, monkeypatch):
+    monkeypatch.setattr(env.agent.tools, "click", lambda **kw: pytest.fail("Executed XML"))
+    xml = "<tool_call>\n<function=click>\n<parameter=target>3</parameter>\n</function></tool_call>"
+    seen = script(monkeypatch, reply("Попробую " + xml), reply("Команда не выполнена"))
+    answer = env.agent.run("Помоги", env.session)
+    assert answer == "Команда не выполнена"
+    assert "<tool_call>" not in str(seen[1]) and xml not in str(memory.recent(env.session))
+
+
+def test_screen_answer_rejects_invented_value(env, monkeypatch):
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: None)
+    monkeypatch.setattr(env.agent.tools, "screen_read", lambda: "ACTIVE WINDOW: Editor\nOther windows: 564\n[1] '75'")
+    script(monkeypatch, reply(calls=[call("screen_read")]), reply("На экране 564."))
+    answer = env.agent.run("Какое число на экране?", env.session)
+    assert "564" not in answer and "не удалось подтвердить" in answer.lower()
+
+
+def test_unavailable_click_replans_for_keyboard_and_reuses_observation(env, monkeypatch):
+    from dave import desktop
+
+    keys = []
+    screens = []
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: None)
+    monkeypatch.setattr(env.agent.tools, "click", lambda target: "Error: no such item")
+    monkeypatch.setattr(desktop, "_need", lambda: NS(KEYBOARD_KEYS=["enter"], press=keys.append))
+    monkeypatch.setattr(desktop, "time", NS(sleep=lambda seconds: None))
+    monkeypatch.setattr(env.agent.tools.desktop, "_keyboard_window", lambda name: NS(title="Form"))
+    monkeypatch.setattr(env.agent.tools, "screen_read", lambda: screens.append(True) or "ACTIVE WINDOW: Form\n[1] '123'")
+    seen = script(monkeypatch,
+                  reply(calls=[call("plan_task", steps=[{"tool": "click"}])]),
+                  reply(calls=[call("click", target="7")]),
+                  reply(calls=[call("plan_task", steps=[{"tool": "press_keys"}, {"tool": "screen_read"}])]),
+                  reply(calls=[call("press_keys", keys="123 + 4×5 enter")]), reply("На экране 123"))
+    result = env.agent.run("Введи данные через интерфейс и проверь экран.", env.session)
+    assert "remaining requested actions" in seen[2][-1]["content"]
+    assert keys == ["1", "2", "3", "+", "4", "*", "5", "enter"]
+    assert screens == [True] and result == "На экране 123"
+
+
+def test_keyboard_batch_followed_by_final_inspection(env, monkeypatch):
+    from dave import desktop
+
+    pressed = []
+    monkeypatch.setattr(env.agent, "_look_first", lambda *args: None)
+    monkeypatch.setattr(desktop, "_need", lambda: NS(KEYBOARD_KEYS=["tab"], press=pressed.append))
+    monkeypatch.setattr(desktop, "time", NS(sleep=lambda seconds: None))
+    monkeypatch.setattr(env.agent.tools.desktop, "_keyboard_window", lambda name: NS(title="Form"))
+    monkeypatch.setattr(env.agent.tools, "screen_read", lambda: "ACTIVE WINDOW: Form\n[1] '37'")
+    steps = [{"tool": "press_keys"}, {"tool": "press_keys"}, {"tool": "screen_read"}]
+    script(monkeypatch, reply(calls=[call("plan_task", steps=steps)]),
+           reply(calls=[call("press_keys", keys="tab 37")]), reply(calls=[call("screen_read")]), reply("37"))
+    assert env.agent.run("Введи данные и проверь экран", env.session) == "37"
+    assert pressed == ["tab", "3", "7"]
+
+
+def test_opening_app_targets_its_own_window(env, monkeypatch):
+    from dave import desktop
+
+    old = desktop.Win(1, "Other", "Other", 11, False)
+    new = desktop.Win(2, "Editor", "Editor", 22, False)
+    monkeypatch.setattr(apps, "open_app", lambda name: "Opened app: Editor.")
+    monkeypatch.setattr(desktop, "_own_pids", lambda: set())
+    monkeypatch.setattr(desktop, "_windows", lambda: [old, new])
+    env.agent.tools.desktop.target = old
+    env.agent.tools.open_app("Editor")
+    assert env.agent.tools.desktop._target_window() == new
+
+
+def test_mac_control_labels_and_positions_are_read_without_ocr(monkeypatch):
+    import sys
+    from dave import desktop
+
+    button = {"AXRole": "AXButton", "AXTitle": "Apply", "AXPosition": (10, 20), "AXSize": (30, 20)}
+    window = {"AXRole": "AXWindow", "AXChildren": [button, {**button, "AXPosition": (400, 400)}]}
+    ax = NS(AXIsProcessTrusted=lambda: True, AXUIElementCreateApplication=lambda pid: {"AXFocusedWindow": window},
+            AXUIElementCopyAttributeValue=lambda item, key, unused: (0, item.get(key)),
+            kAXValueCGPointType=1, kAXValueCGSizeType=2)
+
+    def unpack(value, kind, pair):
+        pair[:] = value
+        return True
+
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    monkeypatch.setitem(sys.modules, "objc", NS(pyobjc_id=lambda value: value))
+    monkeypatch.setattr(desktop.ctypes, "CDLL", lambda path: NS(AXValueGetValue=unpack))
+    items = desktop._mac_items(22, (0, 0, 300, 300))
+    assert items == [desktop.Item("button", "Apply", 25, 30, None)]
+    assert desktop._locate("A", items) is None
+
+
+def test_repeated_search_guides_model_to_actual_sources(env, monkeypatch):
+    link = "https://example.org/found"
+    monkeypatch.setattr(env.agent.tools, "web_search", lambda query: "Title\n" + link + "\nSnippet")
+    visited = []
+    monkeypatch.setattr(env.agent.tools, "fetch_url", lambda url: visited.append(url) or "Source content")
+    seen = script(monkeypatch, reply(calls=[call("web_search", query="first")]),
+                  reply(calls=[call("web_search", query="second")]),
+                  reply(calls=[call("fetch_url", url="https://example.org/guessed")]),
+                  reply(calls=[call("fetch_url", url=link)]), reply("Source content"))
+    assert env.agent.run("Найди в интернете информацию", env.session) == "Source content"
+    assert "No new search results" in last_tool_result(seen[2])
+    assert visited == [link]

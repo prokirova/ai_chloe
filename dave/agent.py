@@ -4,6 +4,7 @@ import json
 import platform
 import re
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from urllib.parse import urlsplit
 
 from .llm import chat as llm_chat
@@ -17,7 +18,8 @@ from .tools import PARAMETERS, SCHEMAS, TOOL_GROUPS, Tools, normalize_arguments,
 
 
 SYSTEM = """You are D.A.V.E., a personal assistant running locally on the user's computer ({os_name}).
-You have tools for files, the shell, web search, a browser and opening apps. Use them when they help; otherwise just answer.
+Use the user's language. Use tools when they help, otherwise just answer.
+Use native tool calls only. Never include tool markup or promises of future actions in an answer.
 
 To open/launch/start a program on the computer, call open_app (not run_shell). If it is not found, call list_apps and retry with the exact name.
 
@@ -34,7 +36,8 @@ COMPUTER CONTROL:
 - A paste shortcut alone does not establish that the text appeared. Check the visible editor after the final paste. Verify an unsaved draft on screen.
 - The latest user request determines the current task. Use earlier conversation only as context and do not resume earlier tasks unless asked.
 - Never ask the user for information that the app itself can show.
-- To type into a field, click the field first.
+- Use type_text for literal text in the requested window. Click only if a specific field needs focus. Never click a guessed label or use press_keys to paste text.
+- An input action includes a fresh screen observation. Report the visible result without item IDs or step numbers.
 - Use switch_window to change windows and close_app to close a program.
 - To CLOSE a program always call close_app. Never click its buttons or menus to close it.
 
@@ -69,7 +72,7 @@ COLLECTING DATA (be efficient: every step costs time):
 - Prefer a page that holds the data itself (an official data page, or an XML/JSON/CSV endpoint found in search results) over a site's home page.
 - Prefer official sources; if the value comes from a news site, say so.
 - When the data is collected, immediately write it to the requested file (write_table for a new CSV/XLSX). Put numbers in rows as numbers.
-- Final answer: 1-3 short sentences with the key values, their date and their source. Say plainly if something could not be found.
+- Cite the exact page URL. Include dates only when relevant and present in the source. Never substitute today's date for the source date.
 
 EXCEL / SPREADSHEET RULES:
 - For exact XLSX addresses, call read_formulas once with the exact range and sheet. Use read_table for a general preview only.
@@ -156,16 +159,22 @@ ASKS = re.compile(
 
 DESKTOP_REQ = re.compile(
     r"зайди|зайти|открой|нажми|кликни|закрой|переключи|"
-    r"включи|выключи|найди|посмотри|прокрути|напиши в|введи|"
-    r"экран|окн[оеау]|приложени|программ|"
+    r"включи|выключи|прокрути|напиши в|введи|"
+    r"экран|окн[оеау]|приложени|программ(?:а|е|у|ой|ы)?\b|"
     r"\b(go to|open|click|press|close|switch|scroll|type|screen|window|app)\b",
     re.I,
 )
 
 SCREEN_WORDS = re.compile(
-    r"экран|окн[оеау]|приложени|программ|screen|window",
+    r"\b(?:экран(?:а|е|у|ом)?|окн[оеау]|интерфейс(?:а|е|ом)?|screen|window|gui)\b",
     re.I,
 )
+WEB_SEARCH_REQUEST = re.compile(
+    r"\b(?:в (?:интернете|сети)|поиск в (?:гугле|яндексе)|веб[- ]?поиск|"
+    r"search (?:the )?(?:web|internet)|(?:find|look up|search) .{0,60}\bonline)\b", re.I,
+)
+DESKTOP_FOLDER = re.compile(r"\b(?:рабоч(?:ем|ий|его|ему) стол(?:е|а|у)?|desktop)\b", re.I)
+TOOL_MARKUP = re.compile(r"<\s*/?\s*(?:tool_call(?:\s|>|$)|function=|parameter=)", re.I)
 OPEN_WEB_URL = re.compile(r"\b(?:открой|open)\s+[<(\[]*https?://", re.I)
 WEB_URL = re.compile(r"https?://[^\s<>]+", re.I)
 WEB_READ_REQUEST = re.compile(
@@ -269,7 +278,7 @@ RATE_SOURCE_HINT = """For a request for currency rates:
 - If rates take effect after today, fetch the source for today's exact date instead.
   Give each value with its unit and effective date.
 """
-READ_IDENTIFIER = re.compile(r"\b[A-Z][A-Z0-9_-]{1,15}\b")
+READ_IDENTIFIER = re.compile(r"\b(?:[A-Z][A-Z0-9_-]{1,15}|\w{4,})\b")
 NO_BROWSER = re.compile(
     r"без браузера|не (?:открывай|используй) браузер|только fetch_url|"
     r"without (?:a |the )?browser|(?:do not|don't) use (?:a |the )?browser|"
@@ -303,9 +312,9 @@ NOT_VERIFIED = (
 )
 
 FINAL_STEP = (
-    "SYSTEM: this is the last step and tools are no longer available. Write the final answer now from what you "
-    "already have: 1-3 short sentences with the key values, their date and their source. If something could not "
-    "be found or done, say so plainly. Do not ask to continue."
+    "SYSTEM: Tools are no longer available. Answer concisely from the verified results in the requested format. "
+    "For web results cite the exact page URL. Include a date only when relevant and supported by the source. "
+    "Say plainly what could not be verified or done. Do not ask to continue."
 )
 
 # read-only tools: calling them again with the same arguments only wastes a step
@@ -373,6 +382,18 @@ class Agent:
         }.get(platform.system(), platform.system())
 
         prompt = "\n\n".join(section for section, group in SYSTEM_PARTS if not group or groups is None or group in groups)
+        if self.tools.require_confirmation:
+            prompt += (
+                "\nThe user requested approval. Call the action tool directly. It will ask for permission "
+                "before making changes. Do not ask for permission in a chat message."
+            )
+        if groups is not None and "desktop" in self.tools.groups and "desktop" not in groups:
+            prompt += (
+                "\nRead the target window before acting. Prefer press_keys for keyboard-driven interfaces. "
+                "For literal text, use type_text directly in the requested window. Never click a guessed label. "
+                "Input actions include a fresh screen observation. Report the visible result without item IDs "
+                "or step numbers. Never infer it from a shortcut alone."
+            )
         return prompt.format(
             facts=facts,
             workdir=tools.WORKDIR,
@@ -394,7 +415,7 @@ class Agent:
     def _quick(self, text):
         """Plain commands are done directly: a small model clicks around instead."""
         t = text.strip()
-        if NOT_APP.search(t):
+        if NOT_APP.search(t) or DESKTOP_FOLDER.search(t) or WEB_SEARCH_REQUEST.search(t):
             return None
 
         switch = SWITCH_RE.fullmatch(t)
@@ -454,8 +475,11 @@ class Agent:
             "content": (
                 "SYSTEM: screen_read was already called. "
                 "Current screen:\n" + _clip(str(look))[:2400]
+                + "\nFor text entry at the current cursor, call type_text directly. "
+                "Blank fields may have no OCR label. Do not click unrelated controls."
             ),
         })
+        return win is not None and look.startswith("ACTIVE WINDOW:")
 
     @staticmethod
     def _tool_arguments(raw_args):
@@ -550,11 +574,27 @@ class Agent:
             and WEB_READ_REQUEST.search(web_text) and not ACTION_REQUEST.search(web_text)
         )
         spreadsheet_task = bool(SPREADSHEET_FILE.search(text))
-        desktop_task = bool(DESKTOP_REQ.search(text)) and not (web_read_only or current_lookup or spreadsheet_task)
+        desktop_folder = None
+        if DESKTOP_FOLDER.search(text) and re.search(
+            r"файл|папк|каталог|сохран|созда|прочита|список|содержим|\b(?:files?|folders?|list|save|read|create)\b|\.\w{1,5}\b",
+            text, re.I,
+        ):
+            desktop_folder = tools.desktop_path()
+        web_request = bool(WEB_SEARCH_REQUEST.search(text))
+        research = web_request and not (
+            current_lookup or web_read_only or ACTION_REQUEST.search(text) or SCREEN_WORDS.search(text)
+            or spreadsheet_task or desktop_folder or wanted_files
+        )
+        desktop_task = bool(DESKTOP_REQ.search(text)) and not (web_read_only or current_lookup or spreadsheet_task or research)
         if desktop_task and not SCREEN_WORDS.search(text) and re.search(r"файл|папк|сайт|интернет|https?://|\b(?:file|folder|web)\b", text, re.I):
             desktop_task = False
-        if desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text)):
-            self._look_first(text, messages)
+        focused_input = False
+        if desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text) or web_request or desktop_folder):
+            focused_input = (
+                self._look_first(text, messages) and not sequential and not self.tools.sending
+                and re.search(r"\b(?:введи|вставь|напиши|type|paste)\b", text, re.I)
+                and not re.search(r"\b(?:пол[ея]|форм\w*|открой|нажми|кликни|выбери|переключи|field|open|press|click|select|switch)\b", text, re.I)
+            )
 
         save_nudges = 0
         nudges = 0
@@ -579,9 +619,14 @@ class Agent:
         appended = {}
         plan_revision = 0
         last_screen = None
+        observed_screen = ""
+        batched_keys = 0
         browser_attempts = set()
+        missing_urls = set()
+        source_urls = {normalize_url(url) for url in WEB_URL.findall(text)}
         allow_browser_fallback = not current_lookup and not NO_BROWSER.search(text)
         page_read = False
+        repeated_search = False
         available_tools = SCHEMAS
         group_hints = {
             "files": r"файл|папк|каталог|прочита|сохран|допиши|file|folder|read|save|append|\.\w{1,5}\b",
@@ -589,12 +634,19 @@ class Agent:
             "web": r"сайт|поиск|найди|интернет|страниц|браузер|https?://|web|search|browse|look up",
             "desktop": r"окн[оаеу]|экран|приложени|нажми|введи|переключ|window|screen|desktop|click|type into",
             "shell": r"терминал|команд|консол|shell|terminal|command",
+            "memory": r"вспомни|памят|переписк|истори[ияю]\s+(?:чат|диалог)|recall|memory|chat history",
         }
         self.tools.groups.update(group for group, pattern in group_hints.items() if re.search(pattern, text, re.I))
+        if desktop_folder:
+            self.tools.groups.add("files")
+            if not desktop_task:
+                self.tools.groups.discard("desktop")
         if desktop_task:
             self.tools.groups.add("desktop")
-        if source_only or current_lookup or web_read_only:
+        if source_only or current_lookup or web_read_only or web_request:
             self.tools.groups.add("web")
+        if research:
+            self.tools.groups = {"web"}
         prompt_state = None
         # Keep room for observations without reserving half the window for every answer.
         tool_budget = budget_for(NUM_CTX, min(answer_budget, NUM_CTX // 3) + 100)
@@ -602,16 +654,17 @@ class Agent:
             read_tools = {"fetch_url", "web_search"}
             available_tools = [schema for schema in SCHEMAS if schema["function"]["name"] in read_tools]
             answer_budget = min(answer_budget, 512)
-        elif web_read_only:
+        elif web_read_only or research:
             read_tools = WEB_READ_TOOLS if allow_browser_fallback else {"fetch_url", "web_search"}
-            requested_identifiers = set(READ_IDENTIFIER.findall(web_text))
+            requested_identifiers = {word.casefold() for word in READ_IDENTIFIER.findall(web_text)}
             available_tools = [
                 schema for schema in SCHEMAS if schema["function"]["name"] in read_tools
             ]
             messages.append({
                 "role": "user",
                 "content": (
-                    "SYSTEM: This request only asks for information. "
+                    "SYSTEM: Read the requested URL if provided. Otherwise search online and follow result URLs. "
+                    "Keep the relevant facts and source links for each requested item. "
                     "After retrieving the requested data, answer directly in chat. "
                     "Preserve the requested entities and the source's date and units. "
                     "If the question names several items, report each one separately. "
@@ -628,7 +681,9 @@ class Agent:
         plan_nudged = False
         previous_failed = False
         replan = False
-        plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or web_read_only or current_lookup)
+        restricted_web = web_read_only or current_lookup or research
+        plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
+        markup_retries = 0
         step = 0
         while step < step_limit:
             step += 1
@@ -647,8 +702,10 @@ class Agent:
             if not current_lookup and state != prompt_state:
                 prompt_state = state
                 messages[0]["content"] = self._system(text, self.tools.groups)
-                if not web_read_only:
-                    core = {"select_tools", "plan_task", "recall"}
+                if not restricted_web:
+                    core = {"select_tools", "plan_task"}
+                    if not self.tools.groups or "memory" in self.tools.groups:
+                        core.add("recall")
                     if save_memory:
                         core.add("remember")
                     names = core.union(*(TOOL_GROUPS[group] for group in self.tools.groups))
@@ -669,19 +726,34 @@ class Agent:
                         ))
                         while len(available_tools) > len(required) and estimate(messages[:1], available_tools) > tool_budget * 0.8:
                             available_tools.pop()
+                if desktop_folder:
+                    messages[0]["content"] += f"\nThe requested Desktop folder is {desktop_folder}."
             step_tools = None if final_step else available_tools
+            if step == 1 and focused_input and not final_step:
+                # The target window was already inspected. Start with the requested input at the cursor.
+                step_tools = [s for s in available_tools if s["function"]["name"] in {"type_text", "select_tools"}]
+            if research and repeated_search and not final_step:
+                step_tools = [schema for schema in available_tools if schema["function"]["name"] != "web_search"]
             request_messages = messages
             if next_tool and not final_step:
                 next_step = json.dumps(self.tools.pending_steps[0], ensure_ascii=False)
                 request_messages = [*messages, {"role": "user", "content": "SYSTEM: Next planned step: " + next_step[:600]}]
             if (plan_first and step == 1) or (replan and not final_step):
                 replan = False
-                step_tools = [schema for schema in available_tools if schema["function"]["name"] == "plan_task"]
+                step_tools = [deepcopy(schema) for schema in available_tools if schema["function"]["name"] == "plan_task"]
                 actions = set().union(*(TOOL_GROUPS[group] for group in self.tools.groups))
                 if save_memory:
                     actions.add("remember")
+                else:
+                    actions.discard("remember")
+                if actions and step_tools:
+                    steps = step_tools[0]["function"]["parameters"]["properties"]["steps"]
+                    steps["items"]["properties"]["tool"]["enum"] = sorted(actions)
                 hints = [f"{fn['name']}: {fn['description'][:90]}" for fn in (s["function"] for s in SCHEMAS)
                          if fn["name"] in actions]
+                if desktop_task:
+                    hints.insert(0, "For a keyboard-driven UI: inspect it, then prefer one press_keys sequence. "
+                                    "Input actions already include the resulting screen. Avoid speculative clicks.")
                 request_messages = [*messages, {"role": "user", "content": (
                     'SYSTEM: Call plan_task once. Plan only the remaining requested actions in order. '
                     'Each step contains only "tool". Use the most precise tool. Skip unnecessary lookups. '
@@ -717,6 +789,16 @@ class Agent:
             tool_calls = getattr(msg, "tool_calls", None) or []
             content = (getattr(msg, "content", None) or "").strip()
             thinking = getattr(msg, "thinking", None)
+            if TOOL_MARKUP.search(content):
+                history_msg = {**history_msg, "content": ""}
+                if not tool_calls:
+                    if markup_retries or step >= step_limit:
+                        return self._finish(session, "Модель вернула служебную команду вместо ответа. Результат не подтверждён.", file_ops)
+                    markup_retries += 1
+                    instruction = ("Answer in plain text using only confirmed results. State what is incomplete."
+                                   if final_step else "Use a native tool call for the next action, or answer from verified results.")
+                    messages.append({"role": "user", "content": "SYSTEM: The text command was not executed. " + instruction})
+                    continue
 
             print(
                 f"[model] step={step} content={bool(content)} "
@@ -733,7 +815,7 @@ class Agent:
                 for call in tool_calls:
                     name = call.function.name
                     error = getattr(call.function, "error", None)
-                    if (web_read_only or current_lookup) and (final_step or name not in read_tools):
+                    if restricted_web and (final_step or name not in read_tools):
                         error = "Tool unavailable for this request. Use existing page text to answer in chat."
 
                     try:
@@ -795,6 +877,22 @@ class Agent:
                             args = {**args, "url": dated_source.format(today=today_text)}
 
                     args = normalize_arguments(name, args)
+                    if name == "type_text" and not self.tools.sending and not re.search(
+                        r"\b(?:enter|return|ввод|энтер|ентер)\b", text, re.I
+                    ):
+                        args.pop("enter", None)
+                        args.pop("press_enter", None)
+                    if desktop_folder and name == "list_dir":
+                        directory = str(args.get("path") or ".").strip().replace("\\", "/").rstrip("/")
+                        if directory.casefold() in {
+                            ".", "desktop", "../desktop", "~/desktop", "рабочий стол", "workspace",
+                            "workdir", "working folder", tools.WORKDIR.as_posix().casefold(),
+                        }:
+                            args["path"] = str(desktop_folder)
+                    if name in {"fetch_url", "browser_open"}:
+                        url = args.get("url") or args.get("link") or args.get("page")
+                        if isinstance(url, str):
+                            args["url"] = normalize_url(url)
                     fn = getattr(self.tools, name, None)
 
                     print(
@@ -826,10 +924,12 @@ class Agent:
                             out = "Skipped: the last planned step already succeeded. Report the result."
                         elif final_step:
                             out = "Skipped: action budget exhausted."
-                        elif declined and mutation:
-                            out = "Skipped: user declined. Stop making changes."
                         elif name == "remember" and not save_memory:
                             out = "Skipped: persistent memory was not requested."
+                        elif name in {"fetch_url", "browser_open"} and str(args.get("url")) in missing_urls:
+                            out = "Skipped: this URL already returned HTTP 404. Choose a different source."
+                        elif research and source_urls and name in {"fetch_url", "browser_open"} and str(args.get("url")) not in source_urls:
+                            out = "Skipped: URL absent from the sources. Use a retrieved link or search again.\n" + "\n".join(sorted(source_urls)[:6])
                         elif call_key in uncertain_calls:
                             out = "Skipped: the effect is uncertain or was declined. Inspect the state before taking another action."
                         elif target and mutation and not matches_step:
@@ -898,6 +998,7 @@ class Agent:
                                     + "\n\n".join(excerpts) + "\n\nSearch results:\n" + out[:1400]
                                 )
                     if name == "screen_read" and out.startswith("ACTIVE WINDOW:"):
+                        observed_screen = out
                         if out == last_screen:
                             out = (
                                 "Screen unchanged. Use the previous screen result. "
@@ -914,18 +1015,20 @@ class Agent:
                             url = url or args.get("link") or args.get("page")
                         if isinstance(url, str):
                             url = normalize_url(url)
-                            if name == "browser_open":
+                            if re.match(r"Error: (?:HTTPError: HTTP Error |browser received HTTP |HTTP )404\b", out, re.I):
+                                missing_urls.add(url)
+                            elif name == "browser_open":
                                 browser_attempts.add(url)
                             elif (
                                 allow_browser_fallback and url and url not in browser_attempts
-                                and not out.startswith("Error: HTTPError: HTTP Error 404")
+                                and "blocked by the domain filter" not in out.casefold()
                                 and (out.startswith("Error:") or not out.split("LINKS ON THIS PAGE", 1)[0].strip())
                             ):
                                 browser_attempts.add(url)
-                                if on_tool:
-                                    on_tool("browser_open", {"url": url})
                                 print(f"[tool] browser_open fallback: {url}", flush=True)
                                 try:
+                                    if on_tool:
+                                        on_tool("browser_open", {"url": url})
                                     browser_result = self.tools.browser_open(url)
                                 except Exception as exc:
                                     browser_result = f"Error: {type(exc).__name__}: {exc}"
@@ -954,12 +1057,22 @@ class Agent:
                             if on_tool:
                                 on_tool("screen_read", {})
                             observation = self.tools.screen_read()
-                            if not observation.startswith("ACTIVE WINDOW:"):
+                            if not observation.startswith("ACTIVE WINDOW:") or "No readable text found" in observation:
                                 raise ValueError(observation[:200])
                             pasted = args.get("text") or args.get("content") or args.get("value")
                             submitted = str(args.get("enter", args.get("press_enter", "false"))).lower() in ("true", "1", "yes", "да")
-                            if name == "type_text" and pasted and not submitted and " ".join(str(pasted).split()) not in " ".join(observation.split()):
-                                raise ValueError("Pasted text was not visible")
+                            if name == "type_text" and pasted and not submitted:
+                                literal = " ".join(str(pasted).split())
+                                # A blinking caret can be read as an extra character. Recheck without pasting twice.
+                                pattern = re.escape(literal) + r"(?!\w)"
+                                if literal and not re.search(pattern, " ".join(observation.split())):
+                                    if on_tool:
+                                        on_tool("screen_read", {})
+                                    observation = self.tools.screen_read()
+                                if not observation.startswith("ACTIVE WINDOW:") or not re.search(pattern, " ".join(observation.split())):
+                                    raise ValueError("Pasted text was not visible")
+                                out = f"Paste verified in the resulting screen. The requested text is visible: {literal[:200]}"
+                            observed_screen = observation
                             out += "\nObserved after action:\n" + observation
                         except Exception as exc:
                             out = f"Unverified: {exc}. Inspect the screen before continuing.\n{out}"
@@ -971,7 +1084,9 @@ class Agent:
                         out = "Unverified: expected evidence was missing. Inspect the current state or revise the plan.\n" + out
                         failed = True
                     if failed:
-                        if (name == "plan_task" and step == 1) or (target and not batch_failed and not declined and previous_failed):
+                        if (name == "plan_task" and step == 1) or (target and not batch_failed and (
+                            previous_failed or (matches_step and name == "click" and out.startswith("Error:"))
+                        )):
                             replan = True
                         previous_failed = True
                         batch_failed = True
@@ -985,10 +1100,26 @@ class Agent:
                             failed_action = None
                         if matches_step:
                             self.tools.pending_steps.pop(0)
+                            batched_keys = self.tools.desktop.last_key_count if name == "press_keys" else 0
+                            if (name in {"click", "type_text", "press_keys", "scroll"}
+                                    and self.tools.pending_steps == [{"tool": "screen_read"}]):
+                                self.tools.pending_steps.pop()  # Already observed immediately after input.
                             plan_finished = not self.tools.pending_steps
                             plan_nudged = False
+                        elif batched_keys > 1 and name == "screen_read" and out.startswith(("ACTIVE WINDOW:", "Screen unchanged.")):
+                            # A single sequence may cover several bare key steps. Only accept the
+                            # final inspection when no other action or explicit constraint remains.
+                            remaining = self.tools.pending_steps
+                            if remaining and len(remaining) <= batched_keys and remaining[-1] == {"tool": "screen_read"} and all(
+                                item == {"tool": "press_keys"} for item in remaining[:-1]
+                            ):
+                                remaining.clear()
+                                plan_finished = True
                         if name == "plan_task":
-                            if failed_action and failed_action[0] in REPEATABLE_READS:
+                            batched_keys = 0
+                            if failed_action and (failed_action[0] in REPEATABLE_READS or (
+                                failed_action[0] == "click" and failed_action[1].startswith("Error:")
+                            )):
                                 failed_action = None
                             plan_revision += 1
                             plan_nudged = False
@@ -1006,12 +1137,17 @@ class Agent:
                         page_text = out.split("LINKS ON THIS PAGE", 1)[0]
                         if usable_evidence([page_text], min_chars=1):
                             page_read = True
-                            matching_lines = [
-                                line for line in page_text.splitlines()
-                                if requested_identifiers.intersection(READ_IDENTIFIER.findall(line))
-                            ][:12]
+                            # Keep relevant excerpts before context fitting can trim the middle of a long page.
+                            matching_lines = {}
+                            for line in page_text.splitlines():
+                                matches = requested_identifiers.intersection(
+                                    word.casefold() for word in READ_IDENTIFIER.findall(line)
+                                )
+                                if matches:
+                                    matching_lines[line] = len(matches)
                             if matching_lines:
-                                out = "Matching lines from the page:\n" + "\n".join(matching_lines) + "\n\n" + out
+                                ranked = sorted(matching_lines, key=matching_lines.get, reverse=True)[:12]
+                                out = "Matching lines from the page:\n" + "\n".join(ranked)[:1600] + "\n\n" + out
 
                     print(
                         f"[tool] -> {out[:3000 if name == 'screen_read' else 500]}",
@@ -1033,7 +1169,23 @@ class Agent:
                             if name == "write_file":
                                 appended = {key: rev for key, rev in appended.items() if key[0] != identity.get("path")}
 
-                    if source_only and name in EVIDENCE_TOOLS:
+                    # A refusal ends this attempt, including any remaining calls in the batch.
+                    if declined:
+                        self.tools.pending_steps.clear()
+                        if name in FILE_TOOLS:
+                            return self._finish(session, "", file_ops)
+                        reply = "Сохранение факта отменено." if name == "remember" else "Действие отменено."
+                        return self._finish(session, reply, file_ops)
+
+                    if research and name in read_tools:
+                        if not failed:
+                            source_urls.update(normalize_url(url) for url in WEB_URL.findall(out))
+                        repeated_search = name == "web_search" and (
+                            out in source_evidence or out.startswith("Skipped: you already called web_search")
+                        )
+                    if repeated_search:
+                        out = "No new search results. Use the previous results or fetch one of their exact URLs."
+                    elif (source_only or research) and name in EVIDENCE_TOOLS and not failed:
                         source_evidence.append(out)
 
                     if current_lookup and name in read_tools:
@@ -1062,12 +1214,10 @@ class Agent:
 
                 continue
 
-            if self.tools.pending_steps and not declined and not final_step and not plan_nudged:
+            if self.tools.pending_steps and not final_step and not plan_nudged:
                 messages.extend([history_msg, {"role": "user", "content": "SYSTEM: Finish the next planned step or report the blocker."}])
                 plan_nudged = True
                 continue
-            if declined and failed_action and failed_action[0] == "remember":
-                return self._finish(session, "Сохранение факта отменено.", file_ops)
             if save_memory and not remembered and not final_step and not failed_action and not nudges:
                 nudges += 1
                 messages.append({"role": "user", "content": "SYSTEM: No fact has been saved. Use remember if the user provided a fact, otherwise ask for it."})
@@ -1078,11 +1228,11 @@ class Agent:
                 return self._finish(session, f"Не удалось подтвердить результат {failed_action[0]}: {failed_action[1]}", file_ops)
 
             # 2. Source-only mode: require retrieved evidence.
-            if source_only:
-                good = usable_evidence(source_evidence)
+            if source_only or research:
+                good = usable_evidence(source_evidence, min_chars=300 if source_only else 1)
 
                 if not good:
-                    if ground_nudges < 2:
+                    if ground_nudges < 2 and not final_step:
                         ground_nudges += 1
                         messages.append(history_msg)
                         messages.append({
@@ -1129,9 +1279,18 @@ class Agent:
                 )
 
             # 4. Do not claim an action was completed without a tool call.
+            if (self.tools.require_confirmation and not called_tool and not nudges
+                    and not final_step and re.search(r"разрешени|подтверждени|согласи|permission|approval", content, re.I)):
+                nudges += 1
+                messages.extend([history_msg, {"role": "user", "content": (
+                    "SYSTEM: Approval has not been given. Use the action tool to display the approval prompt. "
+                    "If essential details are missing, ask only for those details."
+                )}])
+                continue
             gave_up = bool(desktop_task and ASKS.search(content))
 
-            if not called_tool and (CLAIM.search(content) or gave_up):
+            claim_text = re.sub(r"\b(?:не|not)\s+\w+", "", content, flags=re.I)
+            if not called_tool and (CLAIM.search(claim_text) or gave_up):
                 if nudges < 2:
                     nudges += 1
                     messages.append(history_msg)
@@ -1224,6 +1383,17 @@ class Agent:
                         page_read = True
                         continue
                     return self._finish(session, "Не удалось подтвердить актуальные данные по найденным источникам.", file_ops)
+
+            if desktop_task and observed_screen and SCREEN_WORDS.search(text) and not file_ops:
+                # Ignore list indices and background window titles when checking displayed numbers.
+                indices = set(re.findall(r"(?m)^\[(\d+)\]", observed_screen))
+                claims = re.sub(r"\[(\d+)\]", lambda m: "" if m[1] in indices else m[0], content)
+                visible = re.sub(r"(?m)^Other windows:.*$|^\[\d+\]\s*", "", observed_screen)
+                numbers = r"\d+(?:[.,]\d+)?"
+                claimed = set(re.findall(numbers, claims.replace(",", ".")))
+                supported = set(re.findall(numbers, (visible + "\n" + text).replace(",", ".")))
+                if claimed - supported:
+                    return self._finish(session, "Не удалось подтвердить указанные числа по последнему снимку окна.", file_ops)
 
             # 6. Ensure requested files were actually written.
             missing = [
