@@ -173,6 +173,19 @@ def test_isolated_agent_cannot_use_other_tools(workspace, monkeypatch):
     assert agent.trace == [("write_file", False)]
 
 
+def test_chat_without_tools_does_not_advertise_actions(workspace, monkeypatch):
+    agent = Agent(allowed_tools=set())
+    seen = script(monkeypatch, answer("Нет доступа к файлам."))
+    agent.run("Сначала прочитай файл, затем покажи его", "chat-only")
+    assert len(seen) == 1 and not seen[0]["tools"]
+    messages = seen[0]["messages"]
+    assert "No tools are available" in messages[0]["content"]
+    assert not any(name in message["content"] for message in messages for name in (
+        "plan_task", "select_tools", "read_file", "write_file"
+    ))
+    assert not agent.operations
+
+
 def test_exact_file_identity():
     assert not attempted("a.txt", [("created", "beta.txt")])
 
@@ -249,6 +262,27 @@ def test_gguf_auto_discovery_and_profile_switch(workspace, monkeypatch):
     gguf.touch()
     assert models.resolve("Ornith-1.5-9B").gguf == str(gguf)
     assert models.resolve("llama/something-else").gguf is None
+
+
+def test_gguf_snapshot_preserves_link_name(tmp_path, monkeypatch):
+    from dave import local_server
+
+    blob = tmp_path / "abc123"
+    blob.write_bytes(b"GGUF")
+    chosen = tmp_path / "snapshot.gguf"
+    try:
+        chosen.symlink_to(blob)
+    except OSError:
+        # On Windows without Developer Mode, emulate suffix loss during resolve.
+        chosen.write_bytes(blob.read_bytes())
+        original = type(chosen).resolve
+        monkeypatch.setattr(type(chosen), "resolve",
+                            lambda path, **kw: blob if path == chosen else original(path, **kw))
+    assert local_server.gguf_path(chosen) == chosen
+    with pytest.raises(ValueError, match="GGUF"):
+        local_server.gguf_path(blob)
+    with pytest.raises(ValueError, match="GGUF"):
+        local_server.gguf_path(tmp_path / "missing.gguf")
 
 
 def test_model_failure_does_not_change_other_sessions(workspace, monkeypatch):

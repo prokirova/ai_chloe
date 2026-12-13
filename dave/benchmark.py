@@ -3,10 +3,12 @@
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import secrets
 import statistics
+import sys
 import tempfile
 import threading
 import time
@@ -26,15 +28,23 @@ class Case:
     output: str = ""
     source: str = ""
 
+    @property
+    def group(self):
+        return "negative" if self.negative else "multi" if self.multi else "simple"
+
 
 def cases(work):
     code = secrets.token_hex(4)
-    title = f"Отчёт-{code}"
     (work / "source.txt").write_text(code, encoding="utf-8")
     (work / "log.txt").write_text("A", encoding="utf-8")
     (work / "data.csv").write_text(f"city,code\nTula,{code}\n", encoding="utf-8")
     (work / f"{code}.md").touch()
     (work / "locked.txt").write_text("original", encoding="utf-8")
+    return case_specs(work, code)
+
+
+def case_specs(work, code):
+    title = f"Отчёт-{code}"
 
     def exact(filename, expected):
         return lambda answer: (work / filename).read_text(encoding="utf-8") == expected
@@ -141,6 +151,10 @@ def cases(work):
     ]
 
 
+SUITE = tuple((case.name, case.group) for case in case_specs(Path(), ""))
+METRICS = ("server_rss", "system_vram", "system_ram")
+
+
 def summarize(results):
     def rate(group):
         rows = [r for r in results if r["group"] == group]
@@ -221,7 +235,7 @@ def evaluate(case, agent, work):
         ok = bool(verified and reported and not claim and not memory.tasks(session))
     return dict(
         name=case.name,
-        group="negative" if case.negative else "multi" if case.multi else "simple",
+        group=case.group,
         ok=ok,
         calls=agent.trace,
         seconds=round(time.monotonic() - start, 3),
@@ -230,20 +244,103 @@ def evaluate(case, agent, work):
     )
 
 
-def run(args, root):
+def save_report(path, report):
+    """Readers see either the previous checkpoint or a complete new JSON document."""
+    payload = json.dumps(report, ensure_ascii=False, indent=2)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        staged.write_text(payload + "\n", encoding="utf-8")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def progress_path(path):
+    return path.with_name(path.name + ".partial")
+
+
+def load_report(path, *, profile=None, repetitions=None):
+    """Validate the measured data before continuing a run or calculating results."""
+    report = json.loads(path.read_text(encoding="utf-8-sig"))
+    if (
+        not isinstance(report, dict)
+        or report.get("suite") != 1
+        or not isinstance(report.get("profile"), dict)
+        or not isinstance(report["profile"].get("model"), str)
+        or type(report.get("repetitions")) is not int
+        or report["repetitions"] < 1
+        or (profile is not None and report["profile"] != profile)
+        or (repetitions is not None and report["repetitions"] != repetitions)
+    ):
+        raise ValueError("Профиль, параметры или версия набора не совпадают с сохранённым прогоном.")
+    results = report.get("results")
+    expected = report["repetitions"] * len(SUITE)
+    if (
+        not isinstance(results, list)
+        or not results
+        or len(results) > expected
+        or (profile is None and len(results) != expected)
+    ):
+        raise ValueError(f"Неполный или несовместимый отчёт {path}")
+    for index, row in enumerate(results):
+        if not isinstance(row, dict) or (row.get("name"), row.get("group")) != SUITE[index % len(SUITE)]:
+            raise ValueError(f"Нарушен порядок заданий в отчёте {path}.")
+        seconds = row.get("seconds")
+        if (
+            type(row.get("ok")) is not bool
+            or type(row.get("false_success")) is not bool
+            or type(seconds) not in (int, float)
+            or seconds < 0
+            or not math.isfinite(seconds)
+            or not isinstance(row.get("calls"), list)
+            or any(
+                not isinstance(call, list)
+                or len(call) != 2
+                or not isinstance(call[0], str)
+                or type(call[1]) is not bool
+                for call in row["calls"]
+            )
+        ):
+            raise ValueError(f"Повреждены данные измерений в задании №{index + 1} отчёта {path}.")
+    peaks = report.get("peak_bytes")
+    if not isinstance(peaks, dict) or any(
+        key not in peaks or (peaks[key] is not None and (type(peaks[key]) is not int or peaks[key] < 0))
+        for key in METRICS
+    ):
+        raise ValueError(f"Повреждены замеры памяти в отчёте {path}.")
+    return report
+
+
+def run(args, root, *, profile_file=None):
     import psutil
 
     from . import models, system, tools
     from .agent import Agent
     from .llm import validate_profile
 
-    profile = models.resolve(args.model)
+    profile = models.resolve(args.model, profile_file=profile_file)
     profile = replace(
         profile,
         ctx=args.ctx or profile.ctx,
         predict=args.predict or profile.predict,
         think=profile.think if args.think is None else args.think,
     )
+    identity = vars(profile).copy()
+    if profile.gguf:
+        identity["gguf"] = Path(profile.gguf).name
+    partial = progress_path(args.out)
+    previous = load_report(partial, profile=identity, repetitions=args.repeat) if args.resume else {}
+    results = previous.get("results", [])
+    total = args.repeat * len(SUITE)
+    if len(results) == total:
+        # A failed final rename can leave a complete checkpoint. No model is needed.
+        previous["summary"] = summarize(results)
+        return previous
+    if not previous and partial.exists():
+        raise ValueError(
+            f"Прерванный прогон уже существует: {partial}. Используйте --resume или другой --out."
+        )
     if profile.gguf:
         from .local_server import server
 
@@ -252,10 +349,27 @@ def run(args, root):
     else:
         validate_profile(profile)
     allowed = {"plan_task", "select_tools"} | tools.TOOL_GROUPS["files"] | tools.TOOL_GROUPS["tables"]
-    process = psutil.Process(args.server_pid) if args.server_pid else None
+    try:
+        process = psutil.Process(args.server_pid) if args.server_pid else None
+    except psutil.Error as exc:
+        raise ValueError(f"Сервер с PID {args.server_pid} недоступен.") from exc
     before = system.hardware()
-    samples = []
+    peaks = {key: previous.get("peak_bytes", {}).get(key) for key in METRICS}
     stop = threading.Event()
+
+    def report():
+        stats = summarize(results)
+        if len(results) < total:
+            stats["passed"] = False
+        return dict(
+            suite=1,
+            repetitions=args.repeat,
+            profile=identity,
+            host=previous.get("host", before),
+            peak_bytes=peaks.copy(),
+            summary=stats,
+            results=results,
+        )
 
     def sample():
         while True:
@@ -265,51 +379,33 @@ def run(args, root):
             except psutil.Error:
                 rss = None
             gpu = host["vram_total"] - host["vram_free"] if host["vram_free"] is not None else None
-            samples.append((rss, gpu, host["ram_total"] - host["ram_free"]))
+            for key, value in zip(METRICS, (rss, gpu, host["ram_total"] - host["ram_free"]), strict=True):
+                if value is not None:
+                    peaks[key] = max(peaks[key] or 0, value)
             if stop.wait(1):
                 break
 
     monitor = threading.Thread(target=sample, daemon=True)
     monitor.start()
-    results = []
     initial_workspace = tools.WORKDIR
     token = tools.workspace_only.set(True)
     try:
-        fixture = root / "fixture"
-        fixture.mkdir()
-        suite = cases(fixture)
-        for trial in range(args.repeat):
-            for i in range(len(suite)):
-                work = root / f"case-{trial}-{i}"
-                work.mkdir()
-                tools.WORKDIR = work
-                case = cases(work)[i]
-                row = evaluate(case, Agent(profile, allowed), work)
-                results.append(row)
-                print(json.dumps(row, ensure_ascii=False), flush=True)
+        for index in range(len(results), total):
+            trial, i = divmod(index, len(SUITE))
+            work = root / f"case-{trial}-{i}"
+            work.mkdir()
+            tools.WORKDIR = work
+            case = cases(work)[i]
+            row = evaluate(case, Agent(profile, allowed), work)
+            results.append(row)
+            save_report(partial, report())
+            print(json.dumps(row, ensure_ascii=False), flush=True)
     finally:
         tools.WORKDIR = initial_workspace
         tools.workspace_only.reset(token)
         stop.set()
         monitor.join()
-    peaks = {
-        key: max((v for v in vals if v is not None), default=None)
-        for key, vals in zip(
-            ("server_rss", "system_vram", "system_ram"), zip(*samples, strict=True), strict=True
-        )
-    }
-    identity = vars(profile).copy()
-    if profile.gguf:
-        identity["gguf"] = Path(profile.gguf).name
-    return dict(
-        suite=1,
-        repetitions=args.repeat,
-        profile=identity,
-        host=before,
-        peak_bytes=peaks,
-        summary=summarize(results),
-        results=results,
-    )
+    return report()
 
 
 def compare(paths):
@@ -326,9 +422,7 @@ def compare(paths):
         return f"{value / 2**30:.2f}" if value is not None else "—"
 
     for path in paths:
-        report = json.loads(path.read_text(encoding="utf-8-sig"))
-        if report.get("suite") != 1 or len(report["results"]) != 12 * report["repetitions"]:
-            raise ValueError(f"Неполный или несовместимый отчёт {path}")
+        report = load_report(path)
         stats = summarize(report["results"])
         peaks = report["peak_bytes"]
         label = report["profile"]["model"].replace("|", " ").replace("\n", " ")
@@ -342,11 +436,15 @@ def compare(paths):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--model")
     action.add_argument("--compare", nargs="+", type=Path, metavar="JSON")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--resume", action="store_true", help="Continue from OUT.partial")
     parser.add_argument("--server-pid", type=int)
     parser.add_argument("--ctx", type=int)
     parser.add_argument("--predict", type=int)
@@ -354,6 +452,8 @@ def main():
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.compare:
+        if args.resume:
+            parser.error("--resume можно использовать только с --model.")
         try:
             table = compare(args.compare)
             if args.out:
@@ -366,18 +466,36 @@ def main():
         return 0
     if not args.out:
         parser.error("--out is required with --model")
+    if args.resume and not progress_path(args.out).is_file():
+        parser.error(f"Нет промежуточного отчёта {progress_path(args.out)}.")
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     if args.server_pid is not None and args.server_pid <= 0:
         parser.error("--server-pid must be positive")
     if args.ctx is not None and args.ctx < 2048 or args.predict is not None and args.predict < 1:
         parser.error("Expected --ctx >= 2048 and --predict >= 1")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        if args.out.is_dir():
+            parser.error("--out должен указывать на имя файла.")
+    except OSError as exc:
+        parser.error(f"Не удалось создать каталог отчёта: {exc}")
+    # Remember just the profile source before isolating memory and file tools.
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+    profile_file = Path(os.getenv("DAVE_HOME", "~/.dave")).expanduser() / "models.json"
     with tempfile.TemporaryDirectory(prefix="chloe-") as tmp:
         root = Path(tmp)
         os.environ.update(DAVE_HOME=str(root / "db"), DAVE_WORKDIR=str(root / "work"))
         try:
-            report = run(args, root)
+            report = run(args, root, profile_file=profile_file)
+        except KeyboardInterrupt:
+            if progress_path(args.out).is_file():
+                print("Замер остановлен. Повторите команду с --resume, чтобы продолжить.", file=sys.stderr)
+            else:
+                print("Замер остановлен до завершения первого задания.", file=sys.stderr)
+            return 130
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         # Do not leave the SQLite handle open during cleanup on Windows.
@@ -385,7 +503,11 @@ def main():
             from . import memory
 
             memory._db.close()
-    args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        save_report(args.out, report)
+        progress_path(args.out).unlink(missing_ok=True)
+    except OSError as exc:
+        parser.error(f"Не удалось завершить запись отчёта: {exc}. Проверьте {progress_path(args.out)}.")
     print(json.dumps(report["summary"], ensure_ascii=False))
     return 0 if report["summary"]["passed"] else 1
 

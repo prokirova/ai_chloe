@@ -384,11 +384,8 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
 def validate_profile(profile):
     """A single-model server may silently ignore an incorrect model name."""
     if profile.gguf:
-        from pathlib import Path
-        from .local_server import executable
-        path = Path(profile.gguf).expanduser()
-        if not path.is_file() or path.suffix.lower() != ".gguf":
-            raise ValueError(f"Нет файла GGUF: {path}")
+        from .local_server import executable, gguf_path
+        gguf_path(profile.gguf)
         executable()
     elif profile.provider == "llama":
         spec = PROVIDERS["llama"]

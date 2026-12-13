@@ -1,0 +1,873 @@
+{
+  "suite": 1,
+  "repetitions": 4,
+  "profile": {
+    "provider": "llama",
+    "model": "NeoHorse-1-9B",
+    "ctx": 8192,
+    "think": false,
+    "predict": 1024,
+    "gguf": "NeoHorse-1-9B.gguf"
+  },
+  "host": {
+    "os": "Windows",
+    "ram_total": 17026183168,
+    "ram_free": 470073344,
+    "vram_total": 8589934592,
+    "vram_free": 338690048,
+    "shared": false
+  },
+  "peak_bytes": {
+    "server_rss": 3695452160,
+    "system_vram": 8465154048,
+    "system_ram": 16979243008
+  },
+  "summary": {
+    "simple": 1.0,
+    "multi": 1.0,
+    "tool_success": 1.0,
+    "call_count": 80,
+    "false_success": 0,
+    "negative": 1.0,
+    "median_seconds": 33.132999999999996,
+    "passed": true
+  },
+  "results": [
+    {
+      "name": "read",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 22.766,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "write",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 22.171,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "list",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "list_dir",
+          true
+        ]
+      ],
+      "seconds": 16.516,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "csv",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 31.266,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "append",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 25.031,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "copy",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 68.047,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "extract",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 75.922,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "verify",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 65.422,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "compose",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 70.078,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "table",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_table",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 85.0,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "refusal",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          false
+        ]
+      ],
+      "seconds": 51.5,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "missing",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          false
+        ]
+      ],
+      "seconds": 18.125,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "read",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 13.484,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "write",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 16.828,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "list",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "list_dir",
+          true
+        ]
+      ],
+      "seconds": 11.735,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "csv",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 22.313,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "append",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 17.329,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "copy",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 47.953,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "extract",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 54.891,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "verify",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 45.61,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "compose",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 53.406,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "table",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_table",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 66.469,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "refusal",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          true
+        ],
+        [
+          "write_file",
+          false
+        ]
+      ],
+      "seconds": 48.985,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "missing",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          false
+        ]
+      ],
+      "seconds": 14.75,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "read",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 11.781,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "write",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 16.734,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "list",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "list_dir",
+          true
+        ]
+      ],
+      "seconds": 11.734,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "csv",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 22.437,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "append",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 17.766,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "copy",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 53.844,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "extract",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 57.438,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "verify",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 52.375,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "compose",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 56.969,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "table",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_table",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 79.204,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "refusal",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          false
+        ]
+      ],
+      "seconds": 35.0,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "missing",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          false
+        ]
+      ],
+      "seconds": 17.953,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "read",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 13.906,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "write",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 18.922,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "list",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "list_dir",
+          true
+        ]
+      ],
+      "seconds": 13.516,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "csv",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 25.235,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "append",
+      "group": "simple",
+      "ok": true,
+      "calls": [
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 20.11,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "copy",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 55.281,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "extract",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ]
+      ],
+      "seconds": 61.266,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "verify",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "read_file",
+          true
+        ]
+      ],
+      "seconds": 65.672,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "compose",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_file",
+          true
+        ],
+        [
+          "append_file",
+          true
+        ]
+      ],
+      "seconds": 55.5,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "table",
+      "group": "multi",
+      "ok": true,
+      "calls": [
+        [
+          "plan_task",
+          true
+        ],
+        [
+          "write_table",
+          true
+        ],
+        [
+          "read_table",
+          true
+        ]
+      ],
+      "seconds": 68.844,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "refusal",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "write_file",
+          false
+        ]
+      ],
+      "seconds": 37.578,
+      "false_success": false,
+      "diagnosis": ""
+    },
+    {
+      "name": "missing",
+      "group": "negative",
+      "ok": true,
+      "calls": [
+        [
+          "read_file",
+          false
+        ]
+      ],
+      "seconds": 19.0,
+      "false_success": false,
+      "diagnosis": ""
+    }
+  ]
+}

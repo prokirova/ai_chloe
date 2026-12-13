@@ -430,6 +430,14 @@ class Agent:
         relevant.extend(item for _, item in memory.facts(limit=4))
         facts = "\n".join(f"- {item[:350]}" for item in dict.fromkeys(relevant))[:1000] or "(none yet)"
 
+        if self.allowed_tools == frozenset():
+            return (
+                "You are Chloe. Answer the latest message in the user's language and requested format. "
+                "Use earlier messages as context. No tools are available in this conversation. "
+                "Do not claim to have inspected external resources or performed actions. "
+                f"Today is {today.isoformat()}.\nSaved facts (context only):\n{facts}"
+            )
+
         os_name = {
             "Darwin": "macOS",
             "Windows": "Windows",
@@ -815,7 +823,8 @@ class Agent:
         restricted_web = web_read_only or current_lookup or research
         file_order = (ordered_file_actions(text) if not resuming and self.tools.groups <= {"files", "tables"}
                       else [])
-        plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
+        can_plan = self.allowed_tools is None or "plan_task" in self.allowed_tools
+        plan_first = can_plan and sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
         # Batch explicit launch + inspection without waiting for two inference rounds.
         inspection = re.fullmatch(
             r"(?:открой|запусти|open|launch)\s+([^,;]+?)\s+(?:и|and)\s+"

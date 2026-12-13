@@ -14,6 +14,15 @@ import urllib.request
 from pathlib import Path
 
 
+def gguf_path(filename):
+    # A Hugging Face snapshot can point to a hash-named blob with no suffix.
+    # Validate the selected file's name and let llama.cpp follow the link.
+    path = Path(filename).expanduser().absolute()
+    if path.suffix.lower() != ".gguf" or not path.is_file():
+        raise ValueError(f"Нет файла GGUF: {path}")
+    return path
+
+
 def executable():
     explicit = os.environ.get("DAVE_LLAMA_SERVER")
     if explicit:
@@ -50,9 +59,7 @@ class LocalServer:
         with self.lock:
             if self.profile == profile and self.process and self.process.poll() is None:
                 return self.url, self.key
-            model = Path(profile.gguf).expanduser().resolve(strict=True)
-            if not model.is_file() or model.suffix.lower() != ".gguf":
-                raise ValueError("Нужен файл GGUF")
+            model = gguf_path(profile.gguf)
             binary = executable()
             self.close()
             with socket.socket() as sock:

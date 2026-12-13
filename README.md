@@ -3,6 +3,7 @@
 Локальный ассистент для Windows и macOS. Python-пакет и переменные окружения сохраняют имя dave.
 
 - [Установка, смена моделей и восстановление задач](STAGE3.md)
+- [Результаты OCC-4B, Ornith и NeoHorse на Windows](benchmarks/README.md)
 - [Как воспроизвести сравнение моделей](STAGE3.md#benchmark)
 
 ## Windows

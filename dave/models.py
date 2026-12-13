@@ -36,7 +36,7 @@ class Profile:
         return f"{self.provider}/{self.model} · ctx={self.ctx} think={int(self.think)} predict={self.predict}{source}"
 
 
-def profiles():
+def profiles(*, profile_file=None):
     result = {"ollama": Profile("ollama", config.MODEL)}
     for provider, spec in config.PROVIDERS.items():
         think = config.THINK
@@ -53,7 +53,7 @@ def profiles():
             think=False,
             gguf=str(file) if file.is_file() else None,
         )
-    path = config.HOME / "models.json"
+    path = profile_file if profile_file is not None else config.HOME / "models.json"
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
@@ -68,8 +68,8 @@ def profiles():
     return result
 
 
-def resolve(key):
-    available = profiles()
+def resolve(key, *, profile_file=None):
+    available = profiles(profile_file=profile_file)
     if key in available:
         return available[key]
     provider, sep, model = key.partition("/")
