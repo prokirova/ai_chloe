@@ -21,5 +21,7 @@ import pytest  # noqa: E402
 def _default_provider(monkeypatch):
     """По умолчанию тесты идут через провайдера ollama; test_toolcall.py выбирает llama сам."""
     import dave.llm as llm
+    import dave.config as config
 
+    monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
     monkeypatch.setattr(llm, "LLM_PROVIDER", "ollama")

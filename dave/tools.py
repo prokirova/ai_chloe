@@ -1,16 +1,17 @@
 """Tools the agent can call. Anything risky asks for confirmation first."""
 import datetime as dt
+from contextvars import ContextVar
+from contextlib import contextmanager
 import json
 import os
 import re
-import subprocess
 import tempfile
 from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from . import apps, memory
-from .desktop import Desktop
+from . import memory
+from .system import SystemTools, desktop_path as desktop_path
 from .config import local_now, BLOCKED, HOME, MAX_TOOL_CHARS, WEB_BLOCKED_DOMAINS, WORKDIR
 
 RISKY_CLICK = re.compile(
@@ -240,23 +241,11 @@ def fix_escaped_newlines(text: str) -> str:
     return text
 
 
-def desktop_path():
-    """Use the OS desktop location, including redirected Windows folders."""
-    if os.name == "nt":
-        import winreg
-        try:
-            key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as folders:
-                location, _ = winreg.QueryValueEx(folders, "Desktop")
-            return Path(os.path.expandvars(location))
-        except OSError:
-            pass
-    return Path.home() / "Desktop"
-
-
 def file_path(value, base=None):
     """Resolve relative tool arguments and plan constraints against the same folder."""
-    path = Path(value).expanduser()
+    path = Path(value)
+    if path.parts and path.parts[0] == "~":
+        path = path.expanduser()
     if path.is_absolute():
         return path
     base = base or WORKDIR
@@ -265,24 +254,62 @@ def file_path(value, base=None):
     return base / path
 
 
+# Benchmarks can narrow access to a disposable workspace for this context.
+workspace_only = ContextVar("workspace_only", default=False)
+
+
+def file_identity(value, base=None):
+    """Compare equivalent paths without accessing network shares or opening the file."""
+    path = file_path(value, base)
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def _safe_path(p: str) -> Path:
-    path = file_path(p).resolve()
-    if Path.home() not in path.parents and path != Path.home():
+    raw = file_path(p)
+    if os.name == "nt" and (raw.drive.startswith("\\\\") or any(":" in part for part in raw.parts[1:])):
+        raise PermissionError("Network paths and alternate data streams are not allowed.")
+    path = raw.resolve()
+    root = (WORKDIR if workspace_only.get() else Path.home()).resolve()
+    if not path.is_relative_to(root):
         raise PermissionError("Only paths inside your home folder are allowed.")
-    s = str(path)
-    if any(b in s for b in BLOCKED):
-        raise PermissionError("That path is blocked for safety.")
+    for candidate in (raw, path):
+        normalized = candidate.as_posix().casefold()
+        if any(b.casefold() in normalized for b in BLOCKED):
+            raise PermissionError("That path is blocked for safety.")
+    if path.is_file() and path.stat().st_nlink > 1:
+        raise PermissionError("Files with multiple hard links are blocked for safety.")
+    if path.is_relative_to(HOME.resolve()):
+        raise PermissionError("Private assistant data is blocked for safety.")
     return path
 
 
-def _save_workbook(workbook, path, sheet, bounds):
+@contextmanager
+def _staged_file(path, overwrite):
+    """Publish only a verified file. A concurrent creator must not be overwritten."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        yield staged
+        if _safe_path(path) != path:
+            raise PermissionError("Destination changed while writing.")
+        if overwrite:
+            if path.exists():
+                staged.chmod(path.stat().st_mode & 0o777)
+            staged.replace(path)
+        elif os.name == "nt":
+            staged.rename(path)  # Windows rename fails if the destination already exists.
+        else:
+            os.link(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _save_workbook(workbook, path, sheet, bounds, overwrite=True):
     """Verify the edited range in a staged workbook before replacing the file."""
     from openpyxl import load_workbook
     from math import isclose
 
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as temp:
-        staged = Path(temp.name)
-    try:
+    with _staged_file(path, overwrite) as staged:
         workbook.save(staged)
         check = load_workbook(staged, read_only=True)
         try:
@@ -291,7 +318,7 @@ def _save_workbook(workbook, path, sheet, bounds):
             for original, actual in zip_longest(expected, saved):
                 if original is None or actual is None:
                     raise ValueError("Saved range has a different number of rows")
-                for value, stored in zip(original, actual):
+                for value, stored in zip(original, actual, strict=True):
                     if value == stored or (value == "" and stored is None):
                         continue
                     if isinstance(value, float) and isinstance(stored, (int, float)) and isclose(value, stored, rel_tol=1e-15):
@@ -299,9 +326,6 @@ def _save_workbook(workbook, path, sheet, bounds):
                     raise ValueError("Saved cell differs from the requested value")
         finally:
             check.close()
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 class Browser:
@@ -331,7 +355,7 @@ class Browser:
                 "The agent's browser is not installed. Tell the user to run in Terminal: "
                 "python -m playwright install chromium  (then restart). Meanwhile use fetch_url instead. "
                 f"Details: {str(e)[:120]}"
-            )
+            ) from e
         self.ctx.route("**/*", lambda route: route.abort() if _web_url_blocked(route.request.url) else route.continue_())
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
 
@@ -496,7 +520,7 @@ class FileContent(str):
 
 
 class Tools:
-    def __init__(self):
+    def __init__(self, system=None):
         self.session = "cli"
         self.message_id = None
         self.selected_group = None
@@ -506,7 +530,8 @@ class Tools:
         self.require_confirmation = False
         self.sending = False
         self.browser = Browser()
-        self.desktop = Desktop()
+        self.system = system or SystemTools()
+        self.desktop = self.system.desktop
 
     # ---- files ----
     def list_dir(self, path=".", **kw):
@@ -664,14 +689,15 @@ class Tools:
         p.parent.mkdir(parents=True, exist_ok=True)
 
         if p.suffix.lower() == ".csv":
-            with p.open("w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(columns)
-                writer.writerows(rows)
-            with p.open(encoding="utf-8-sig", newline="") as f:
-                for expected, actual in zip_longest([columns, *rows], csv.reader(f)):
-                    if expected is None or actual != ["" if value is None else str(value) for value in expected]:
-                        return "Unverified: saved CSV differs from the requested table."
+            with _staged_file(p, exists) as staged:
+                with staged.open("w", encoding="utf-8-sig", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(columns)
+                    writer.writerows(rows)
+                with staged.open(encoding="utf-8-sig", newline="") as f:
+                    for expected, actual in zip_longest([columns, *rows], csv.reader(f)):
+                        if expected is None or actual != ["" if value is None else str(value) for value in expected]:
+                            raise ValueError("Saved CSV differs from the requested table.")
 
         else:
             try:
@@ -701,7 +727,7 @@ class Tools:
                 for cell in row:
                     cell.alignment = alignment
             _save_workbook(workbook, p, worksheet, dict(min_row=1, max_row=len(rows) + 1,
-                                                        min_col=1, max_col=len(columns)))
+                                                        min_col=1, max_col=len(columns)), overwrite=exists)
             workbook.close()
 
         return (
@@ -783,7 +809,6 @@ class Tools:
 
     def set_formula(self, path, cell, formula, sheet=None, **kw):
         """Write an Excel formula into one cell."""
-        import json
         from openpyxl import load_workbook
         from openpyxl.utils.cell import coordinate_from_string
         from openpyxl.utils.exceptions import CellCoordinatesException
@@ -981,9 +1006,9 @@ class Tools:
             bounds = dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col, values_only=True)
             formula_rows = formula_ws.iter_rows(**bounds)
             value_rows = values_ws.iter_rows(**bounds)
-            for row_number, (formulas, values) in enumerate(zip(formula_rows, value_rows), start=min_row):
+            for row_number, (formulas, values) in enumerate(zip(formula_rows, value_rows, strict=True), start=min_row):
                 row_result = []
-                for column, (formula, value) in enumerate(zip(formulas, values), start=min_col):
+                for column, (formula, value) in enumerate(zip(formulas, values, strict=True), start=min_col):
                     row_result.append({
                         "cell": f"{get_column_letter(column)}{row_number}",
                         "formula": (
@@ -1056,9 +1081,11 @@ class Tools:
             return f"User declined. File was not changed: {p}"
 
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-        if p.read_bytes() != content.replace("\n", os.linesep).encode("utf-8"):
-            return "Unverified: saved file content differs from the requested text."
+        data = content.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
+        with _staged_file(p, exists) as staged:
+            staged.write_bytes(data)
+            if staged.read_bytes() != data:
+                raise ValueError("Saved file content differs from the requested text.")
 
         return f"File {'overwritten' if exists else 'created'}: {p}"
 
@@ -1098,9 +1125,10 @@ class Tools:
         if self.require_confirmation and not self.confirm(question):
             return f"User declined. File was not changed: {p}"
 
-        data = content.replace("\n", os.linesep).encode("utf-8")
+        data = content.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
         try:
-            with p.open("a+b") as file:
+            flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(p, flags), "r+b") as file:
                 start = file.seek(0, os.SEEK_END)
                 file.write(data)
                 file.seek(start)
@@ -1116,11 +1144,7 @@ class Tools:
     def run_shell(self, command):
         if not self.confirm(f"Run shell command in {WORKDIR}:\n$ {command}"):
             return "User declined."
-        try:
-            r = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=90)
-        except subprocess.TimeoutExpired:
-            return "Command timed out after 90s."
-        return (f"exit={r.returncode}\n{r.stdout}\n{r.stderr}")[:4000]
+        return self.system.shell(command, WORKDIR)
 
     # ---- web ----
     def web_search(self, query=None, **kw):
@@ -1210,16 +1234,16 @@ class Tools:
         name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
         if name and self.require_confirmation and not self.sending and not self.confirm(f"Open '{name}'?"):
             return "User declined. App was not opened."
-        result = apps.open_app(name)
+        result = self.system.open_app(name)
         if result.startswith("Opened app:"):
             self.desktop.reset()
             self.desktop.launched = result.removeprefix("Opened app:").strip().rstrip(".")
         return result
 
     def list_apps(self, filter="", **kw):
-        return apps.list_apps(filter or kw.get("query") or kw.get("name") or "")
+        return self.system.list_apps(filter or kw.get("query") or kw.get("name") or "")
 
-    # ---- desktop (Windows) ----
+    # ---- desktop ----
     def screen_read(self, window="", question="", **kw):
         return self.desktop.screen_read(window or kw.get("name") or kw.get("app") or "", question)
 

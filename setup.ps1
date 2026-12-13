@@ -34,39 +34,34 @@ if (-not (Test-Command ffmpeg)) {
 # --- Install Python 3.12 ---
 # Python 3.12 has ready-made wheels for every dependency; 3.13/3.14/3.15 may force slow
 # source builds that fail (onnxruntime, pydantic-core, etc.).
-if (-not (Test-Command py)) {
+$hasPython312 = $false
+if (Test-Command py) {
+    & py -3.12 -V 2>$null
+    $hasPython312 = ($LASTEXITCODE -eq 0)
+}
+if (-not $hasPython312) {
     Write-Host "Installing Python 3.12..."
     winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" +
                 [System.Environment]::GetEnvironmentVariable("Path","User")
 }
 
-$PY = "py -3.12"
-
-# --- Recreate .venv if it isn't Python 3.12 ---
+# Keep existing environments intact.
 if (Test-Path ".venv\Scripts\python.exe") {
-    $verOk = & cmd /c "$PY -c `"import sys; print(sys.version_info[:2] == (3, 12))`"" 2>$null
-    # Check the *existing* venv, not the system python
-    $venvOk = & .\.venv\Scripts\python.exe -c "import sys; print(sys.version_info[:2] == (3, 12))" 2>$null
-    if ($venvOk -ne "True") {
-        Write-Host "Existing .venv is not Python 3.12 - recreating it"
-        Remove-Item -Recurse -Force .venv
-    }
+    & .\.venv\Scripts\python.exe -c "import sys; sys.exit(sys.version_info[:2] != (3,12))"
+    if ($LASTEXITCODE -ne 0) { throw "Move the existing .venv aside before installing Python 3.12." }
+} else {
+    & py -3.12 -m venv .venv
+    if ($LASTEXITCODE -ne 0) { throw "Python 3.12 could not create .venv." }
 }
-if (-not (Test-Path ".venv")) {
-    & cmd /c "$PY -m venv .venv"
-}
-. .\.venv\Scripts\Activate.ps1
-python -m pip install -U pip
-python -m pip install -r requirements.txt
-playwright install chromium
-
-# --- Voice transcription is optional: a failure here must not break the install ---
-try {
-    python -m pip install -r requirements-voice.txt
-} catch {
-    Write-Host "WARNING: voice transcription not installed (text still works). Retry later: pip install -r requirements-voice.txt"
-}
+$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+& $python -m pip install -U pip
+& $python -m pip install -r requirements.txt -r requirements-desktop.txt
+if ($LASTEXITCODE -ne 0) { throw "Installation of required packages failed." }
+& $python -m playwright install chromium
+if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed." }
+& $python -m pip install -r requirements-voice.txt
+if ($LASTEXITCODE -ne 0) { Write-Warning "Optional voice transcription is unavailable." }
 
 # --- Detect RAM and choose model ---
 $RAM_GB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
@@ -87,17 +82,12 @@ if (-not (Get-Process ollama -ErrorAction SilentlyContinue)) {
 # --- Pull the model (use full path to avoid PATH issues) ---
 & $ollamaExe pull $MODEL
 
-# --- Create .env if missing, then update DAVE_MODEL ---
+if ($LASTEXITCODE -ne 0) { throw "Ollama could not download the model." }
 if (-not (Test-Path ".env")) {
-    Copy-Item ".env.example" ".env"
+    $template = Get-Content -Raw -Encoding UTF8 ".env.example"
+    $content = $template -replace '(?m)^DAVE_MODEL=[^\r\n]*', "DAVE_MODEL=$MODEL"
+    [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot ".env"), $content, [System.Text.UTF8Encoding]::new($false))
 }
-$envContent = Get-Content ".env"
-if ($envContent -match '^DAVE_MODEL=') {
-    $envContent = $envContent -replace '^DAVE_MODEL=.*', "DAVE_MODEL=$MODEL"
-} else {
-    $envContent += "DAVE_MODEL=$MODEL"
-}
-Set-Content -Path ".env" -Value $envContent
 
 Write-Host ""
 Write-Host "Done. Start chatting with:  .\.venv\Scripts\Activate.ps1 ; python -m dave"

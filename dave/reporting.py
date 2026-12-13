@@ -78,8 +78,8 @@ def compose(reply: str, ops) -> str:
 
 
 _SAVE = re.compile(
-    r"(?:сохрани\w*|запиши\w*|записать|создай\w*|save|write|store)\b[^.\n]{0,80}?"
-    r"([\w\-./~]+\.(?:md|txt|json|csv|py|html|yaml|yml|log))(?![\w])",
+    r"(?<!не )(?<!not )\b(?:сохрани\w*|запиши\w*|записать|создай\w*|save|create|write|store)\b[^.\n]{0,80}?"
+    r"([\w\-./~]+\.(?:md|txt|json|csv|xlsx|py|html|yaml|yml|log))(?![\w])",
     re.I,
 )
 
@@ -96,4 +96,5 @@ def requested_files(text: str):
 
 def attempted(name: str, ops) -> bool:
     """Did a write_file/append_file call for this file happen (even if the user declined)?"""
-    return any(name.lower() in (detail or "").lower() for _status, detail in ops)
+    return any(name.casefold() == (detail or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+               for _status, detail in ops)

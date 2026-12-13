@@ -1,3 +1,5 @@
+import sys
+
 from . import memory
 from .agent import Agent
 from .answers import is_yes
@@ -23,15 +25,18 @@ def confirm(q):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         _loop()
-    except QuitRequested:
+    except (QuitRequested, EOFError):
         return
 
 
 def _loop():
     agent = Agent()
-    print("D.A.V.E. (local). Commands: /new  /facts  /forget <id>  /multi  /quit")
+    print("Chloe · /model /models /hardware /permissions /tasks /resume [id] /discard <id> /new  /facts  /forget <id>  /multi  /quit")
     while True:
         try:
             text = read_input("\nyou > ").strip()
@@ -69,11 +74,17 @@ def _loop():
                 print(f"{i}: {f}")
             continue
         if text.startswith("/forget "):
-            memory.forget(int(text.split()[1]))
+            try:
+                memory.forget(int(text.split()[1]))
+            except (ValueError, OverflowError):
+                print("Укажите числовой идентификатор из /facts.")
             continue
         try:
-            reply = agent.run(text, "cli", confirm)
+            if text.split()[0] in {"/model", "/models", "/tasks", "/resume", "/discard", "/hardware", "/permissions"}:
+                reply = agent.command(text, "cli", confirm)
+            else:
+                reply = agent.run(text, "cli", confirm)
         except KeyboardInterrupt:
-            print("\nВыполнение запроса прервано.")
+            print("\nВыполнение прервано. /tasks — список, /resume — продолжить.")
             continue
-        print(f"\ndave > {reply}")
+        print(f"\nChloe > {reply}")

@@ -1,11 +1,16 @@
-# D.A.V.E. local
+# Chloe AI 0.4.5 · Agent Stability
 
-A free, offline-first take on a desktop AI agent. No AI subscription, no API keys.
-Brain = a local model through Ollama. Hands = files, shell, web search, its own Chrome.
+Локальный ассистент для Windows и macOS. Python-пакет и переменные окружения сохраняют имя dave.
+
+- [Установка, смена моделей и восстановление задач](STAGE3.md)
+- [Как воспроизвести сравнение моделей](STAGE3.md#benchmark)
+
+## Windows
+    .\setup.ps1
+    .\.venv\Scripts\python.exe -m dave
 
 ## Install (macOS)
-    cd dave-local
-    ./setup.sh
+    bash setup.sh
 
 Python 3.12 is used (installed via Homebrew if missing). Voice transcription is optional:
 `pip install -r requirements-voice.txt` (if that fails, everything except voice messages still works).

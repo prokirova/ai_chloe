@@ -13,13 +13,13 @@ brew list python@3.12 >/dev/null 2>&1 || brew install python@3.12
 PY="$(brew --prefix python@3.12)/bin/python3.12"
 
 if [ -x .venv/bin/python ] && ! .venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info[:2]==(3,12) else 1)'; then
-  echo "Existing .venv is not Python 3.12 - recreating it"
-  rm -rf .venv
+  echo "Move the existing .venv aside before installing Python 3.12."
+  exit 1
 fi
 [ -d .venv ] || "$PY" -m venv .venv
 source .venv/bin/activate
 pip install -U pip
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-desktop.txt
 playwright install chromium
 
 # Voice transcription is optional: a failure here must not break the install.
@@ -36,8 +36,9 @@ brew services start ollama >/dev/null 2>&1 || (ollama serve >/dev/null 2>&1 &)
 sleep 3
 ollama pull "$MODEL"
 
-[ -f .env ] || cp .env.example .env
-sed -i '' "s/^DAVE_MODEL=.*/DAVE_MODEL=$MODEL/" .env
+if [ ! -f .env ]; then
+  sed "s/^DAVE_MODEL=.*/DAVE_MODEL=$MODEL/" .env.example > .env
+fi
 
 echo
 echo "Done. Start chatting with:  source .venv/bin/activate && python -m dave"

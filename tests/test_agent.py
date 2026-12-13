@@ -721,7 +721,7 @@ def test_research_deliverables(env, monkeypatch):
     assert "проверены" in answer and str(root) in facts[0]
     assert json.loads(api.read_table(str(root / "research.xlsx")))["rows"] == [["A", 2000], ["B", 2001]]
     assert "https://example.org/B" in (root / "report.txt").read_text()
-    assert (root / "conclusions.txt").read_text() == "A раньше"
+    assert (root / "conclusions.txt").read_text(encoding="utf-8") == "A раньше"
 
 
 def test_sample_formula_table_is_one_verified_write(env, monkeypatch):

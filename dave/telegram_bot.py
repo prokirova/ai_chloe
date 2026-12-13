@@ -23,11 +23,11 @@ def transcribe(path: str) -> str:
     if _whisper is None:
         try:
             from faster_whisper import WhisperModel
-        except ImportError:
+        except ImportError as exc:
             raise RuntimeError(
                 "Voice transcription is not installed. Run: pip install -r requirements-voice.txt "
                 "(works best on Python 3.12)"
-            )
+            ) from exc
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     segments, _ = _whisper.transcribe(path)
     return " ".join(s.text.strip() for s in segments)
@@ -105,7 +105,7 @@ async def _handle(update, ctx):
             pending.pop(chat, None)
         return is_yes(ans)
 
-    reply = await loop.run_in_executor(pool, lambda: agent.run(text, f"tg{chat}", confirm))
+    reply = await loop.run_in_executor(pool, lambda: (agent.command if kind == "text" else agent.run)(text, f"tg{chat}", confirm))
     for i in range(0, len(reply), 4000):
         await msg.reply_text(reply[i:i + 4000])
 

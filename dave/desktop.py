@@ -156,11 +156,11 @@ _ocr_pool = ThreadPoolExecutor(1)
 def _need():
     """Check optional desktop dependencies and configure PyAutoGUI."""
     try:
-        import mss
-        import psutil
+        import mss  # noqa: F401 - dependency check
+        import psutil  # noqa: F401 - dependency check
         import pyautogui
-        import pyperclip
-        from PIL import Image
+        import pyperclip  # noqa: F401 - dependency check
+        from PIL import Image  # noqa: F401 - dependency check
     except ImportError as e:
         raise RuntimeError(
             f"Desktop control needs extra packages (missing: {e.name}). "
@@ -363,7 +363,8 @@ def _windows():
 
         return True
 
-    user32.EnumWindows(_ENUM(callback), 0)
+    if not user32.EnumWindows(_ENUM(callback), 0):
+        raise ctypes.WinError()
     return found
 
 
@@ -457,13 +458,12 @@ def _focus(hwnd):
             foreground_thread, current_thread, True
         )
 
-    user32.BringWindowToTop(hwnd)
-    user32.SetForegroundWindow(hwnd)
-
-    if foreground_thread:
-        user32.AttachThreadInput(
-            foreground_thread, current_thread, False
-        )
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if foreground_thread:
+            user32.AttachThreadInput(foreground_thread, current_thread, False)
 
     time.sleep(0.25)
 

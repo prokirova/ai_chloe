@@ -15,3 +15,5 @@ __pycache__/
 Thumbs.db
 
 ROADMAP.md
+.stage3/
+/models/*.gguf

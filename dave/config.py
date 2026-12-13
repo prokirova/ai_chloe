@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
-HOME = pathlib.Path(os.getenv("DAVE_HOME", pathlib.Path.home() / ".dave"))
+HOME = pathlib.Path(os.getenv("DAVE_HOME", pathlib.Path.home() / ".dave")).expanduser()
 HOME.mkdir(parents=True, exist_ok=True)
 
 LLM_PROVIDER = os.getenv("DAVE_PROVIDER", "ollama").lower()

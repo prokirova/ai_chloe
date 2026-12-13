@@ -2,15 +2,18 @@
 
 import json
 import time
+from threading import Lock
 from types import SimpleNamespace
 
 import ollama
 from ollama import ResponseError
 from openai import OpenAI, RateLimitError
 
+from .local_server import server
 from .config import LLM_PROVIDER, MODEL, THINK, PROVIDERS
 
 
+_client_lock = Lock()
 _client = None
 _client_key = None
 
@@ -132,10 +135,12 @@ def _decode_call(name, raw_arguments, truncated=False):
     message for the model. The tool must NOT run when error is set.
     An empty string is treated as {} (valid for tools without parameters).
     """
-    if isinstance(raw_arguments, str) and not raw_arguments.strip():
+    if not truncated and isinstance(raw_arguments, str) and not raw_arguments.strip():
         return {}, None
 
     try:
+        if truncated:
+            raise ValueError("Incomplete model response")
         return _parse_arguments(raw_arguments), None
     except ValueError as exc:
         reason = (
@@ -196,12 +201,12 @@ def _ollama_recovery(messages, exc):
     return transcript
 
 
-def _chat_ollama(messages, tools, options):
+def _chat_ollama(messages, tools, options, profile=None):
     request = {
-        "model": MODEL,
+        "model": profile.model if profile else MODEL,
         "messages": _ollama_messages(messages),
         "tools": tools or None,
-        "think": THINK,
+        "think": profile.think if profile else THINK,
         "options": options,
         "keep_alive": "30m",
     }
@@ -220,33 +225,38 @@ def _chat_ollama(messages, tools, options):
             raise
 
     raw = response.message
-    calls = []
-    history_calls = []
+    return _response(raw, len(messages), "ollama", getattr(response, "done_reason", "") == "length")
 
-    for index, call in enumerate(raw.tool_calls or []):
-        name = call.function.name
-        arguments = _parse_arguments(call.function.arguments or "{}")
-        call_id = f"ollama-{len(messages)}-{index}"
 
-        calls.append(SimpleNamespace(
-            id=call_id,
-            function=SimpleNamespace(name=name, arguments=arguments),
-        ))
+def _response(raw, turn, provider, truncated=False):
+    """Accept structured calls only. Never execute markup in user-visible text."""
+    calls, history_calls = [], []
+    incoming = getattr(raw, "tool_calls", None) or []
+    legacy = getattr(raw, "function_call", None)
+    if legacy and not incoming:
+        incoming = [SimpleNamespace(function=legacy)]
+    ids = set()
+    for index, call in enumerate(incoming):
+        function = call.function
+        name = function.name
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Missing tool name")
+        arguments, error = _decode_call(name, function.arguments, truncated)
+        call_id = getattr(call, "id", None)
+        if not isinstance(call_id, str) or not call_id or call_id in ids:
+            call_id = f"{provider}-{turn}-{index}"
+            while call_id in ids:
+                call_id += "_"
+        ids.add(call_id)
+        calls.append(SimpleNamespace(id=call_id, function=SimpleNamespace(
+            name=name, arguments=arguments, error=error)))
         history_calls.append(_history_call(call_id, name, arguments))
-
-    history = {
-        "role": "assistant",
-        "content": raw.content or "",
-    }
-
+    content = raw.content or ""
+    history = {"role": "assistant", "content": content}
     if history_calls:
         history["tool_calls"] = history_calls
-
-    return SimpleNamespace(
-        content=raw.content or "",
-        tool_calls=calls,
-        thinking=getattr(raw, "thinking", None),
-    ), history
+    return SimpleNamespace(content=content, tool_calls=calls,
+                           thinking=getattr(raw, "thinking", None) or getattr(raw, "reasoning_content", None)), history
 
 
 # ---------------------------------------------------------------------------
@@ -280,31 +290,41 @@ def _complete_zai(create, request):
             time.sleep(wait)
 
 
-def _chat_openai_compatible(messages, tools, options):
+def _chat_openai_compatible(messages, tools, options, profile=None):
     global _client, _client_key
 
-    spec = PROVIDERS.get(LLM_PROVIDER)
+    provider = profile.provider if profile else LLM_PROVIDER
+    spec = PROVIDERS.get(provider)
     if spec is None:
-        raise ValueError(f"Unknown DAVE_PROVIDER: {LLM_PROVIDER}")
+        raise ValueError(f"Unknown DAVE_PROVIDER: {provider}")
 
     if not spec["api_key"]:
         raise ValueError(
-            f"DAVE_{LLM_PROVIDER.upper()}_KEY is empty: add the API key to .env"
+            f"DAVE_{provider.upper()}_KEY is empty: add the API key to .env"
         )
+
+    if profile:
+        spec = {**spec, "model": profile.model}
+        if profile.gguf:
+            spec["base_url"], spec["api_key"] = server.start(profile)
 
     # The client caches its base_url, so a provider switch needs a new one.
     client_key = (spec["base_url"], spec["api_key"])
-    if _client is None or _client_key != client_key:
-        _client = OpenAI(
-            base_url=spec["base_url"],
-            api_key=spec["api_key"],
-            timeout=180.0,
-            **({"max_retries": 0} if LLM_PROVIDER == "zai" else {}),
-        )
-        _client_key = client_key
+    with _client_lock:
+        if _client is None or _client_key != client_key:
+            if _client is not None and hasattr(_client, "close"):
+                _client.close()
+            _client = OpenAI(
+                base_url=spec["base_url"],
+                api_key=spec["api_key"],
+                timeout=180.0,
+                **({"max_retries": 0} if provider == "zai" else {}),
+            )
+            _client_key = client_key
+        client = _client
 
     print(
-        f"[LLM] Provider={LLM_PROVIDER} | Model={spec['model']} "
+        f"[LLM] Provider={provider} | Model={spec['model']} "
         f"| URL={spec['base_url']}",
         flush=True,
     )
@@ -333,12 +353,16 @@ def _chat_openai_compatible(messages, tools, options):
     extra.update(spec["extra_body"])
     for key in spec["drop"]:
         extra.pop(key, None)
+    if provider == "llama":
+        extra["chat_template_kwargs"] = {"enable_thinking": profile.think if profile else THINK}
+    if profile and provider == "zai":
+        extra["thinking"] = {"type": "enabled" if profile.think else "disabled"}
     if extra:
         request["extra_body"] = extra
 
     if tools and spec["max_tools"] and len(tools) > spec["max_tools"]:
         print(
-            f"[LLM] {LLM_PROVIDER} accepts {spec['max_tools']} tools max, "
+            f"[LLM] {provider} accepts {spec['max_tools']} tools max, "
             f"sending the first {spec['max_tools']} of {len(tools)}",
             flush=True,
         )
@@ -347,50 +371,40 @@ def _chat_openai_compatible(messages, tools, options):
     if tools:  # the final "answer now" step is sent without tools
         request["tools"] = tools
 
-    create = _client.chat.completions.create
-    response = _complete_zai(create, request) if LLM_PROVIDER == "zai" else create(**request)
+    create = client.chat.completions.create
+    response = _complete_zai(create, request) if provider == "zai" else create(**request)
 
+    if not response.choices:
+        raise ValueError("Провайдер вернул пустой набор ответов.")
     choice = response.choices[0]
     raw = choice.message
-    truncated = getattr(choice, "finish_reason", None) == "length"
-    calls = []
-    history_calls = []
-
-    for call in raw.tool_calls or []:
-        name = call.function.name
-        arguments, error = _decode_call(name, call.function.arguments, truncated)
-
-        calls.append(SimpleNamespace(
-            id=call.id,
-            function=SimpleNamespace(
-                name=name,
-                arguments=arguments,
-                error=error,
-            ),
-        ))
-        history_calls.append(_history_call(call.id, name, arguments))
-
-    history = {
-        "role": "assistant",
-        "content": raw.content or "",
-    }
-
-    if history_calls:
-        history["tool_calls"] = history_calls
-
-    return SimpleNamespace(
-        content=raw.content or "",
-        tool_calls=calls,
-        thinking=getattr(raw, "reasoning_content", None),
-    ), history
+    return _response(raw, len(messages), provider, getattr(choice, "finish_reason", None) == "length")
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
+def validate_profile(profile):
+    """A single-model server may silently ignore an incorrect model name."""
+    if profile.gguf:
+        from pathlib import Path
+        from .local_server import executable
+        path = Path(profile.gguf).expanduser()
+        if not path.is_file() or path.suffix.lower() != ".gguf":
+            raise ValueError(f"Нет файла GGUF: {path}")
+        executable()
+    elif profile.provider == "llama":
+        spec = PROVIDERS["llama"]
+        try:
+            with OpenAI(base_url=spec["base_url"], api_key=spec["api_key"], timeout=5, max_retries=0) as client:
+                names = [item.id for item in client.models.list()]
+        except Exception as exc:
+            raise ValueError("Не удалось получить список моделей llama.cpp. Проверьте DAVE_LLAMA_URL.") from exc
+        if profile.model not in names:
+            raise ValueError(f"Запрошена {profile.model}, сервер предлагает {names}")
 
-def chat(messages, tools, options):
-    if LLM_PROVIDER == "ollama":
-        return _chat_ollama(messages, tools, options)
 
-    return _chat_openai_compatible(messages, tools, options)
+def chat(messages, tools, options, profile=None):
+    provider = profile.provider if profile else LLM_PROVIDER
+    backend = _chat_ollama if provider == "ollama" else _chat_openai_compatible
+    with server.lock:
+        if server.process and not (profile and profile.gguf):
+            server.close()
+        return backend(messages, tools, options, profile)

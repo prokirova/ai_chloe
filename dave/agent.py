@@ -3,13 +3,15 @@ import inspect
 import json
 import platform
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from urllib.parse import urlsplit
 
-from .llm import chat as llm_chat
+from .llm import chat as llm_chat, validate_profile
 
-from . import memory, tools
+from . import memory, tools, models, system, config
+from .runtime import Journal, changed_files, digest, ordered_file_actions, outstanding
 from .config import BASE_PREDICT, DAVE_TIMEZONE, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, local_now
 from .context import budget_for, estimate, fit_context
 from .grounding import EVIDENCE_TOOLS, is_source_only, unverified_quotes, usable_evidence
@@ -369,8 +371,58 @@ def _split_names(raw):
 
 class Agent:
 
-    def __init__(self):
+    def __init__(self, profile=None, allowed_tools=None):
         self.tools = Tools()
+        self.profile = profile
+        self.allowed_tools = None if allowed_tools is None else frozenset(allowed_tools)
+        self.operations = []
+        self._lock = threading.Lock()
+
+    @property
+    def trace(self):
+        return [(name, ok) for name, _, ok in self.operations]
+
+    def command(self, text, session="cli", confirm=None, on_tool=None):
+        parts = text.strip().split(maxsplit=1)
+        if not parts:
+            return ""
+        cmd = parts[0]
+        arg = parts[1] if len(parts) > 1 else ""
+        try:
+            if cmd == "/permissions":
+                return self.tools.system.permissions(tools.WORKDIR)
+            if cmd == "/hardware":
+                return system.describe()
+            if cmd == "/models":
+                return "\n".join(f"{k} — {v.describe()}" for k, v in models.profiles().items())
+            if cmd == "/model":
+                key = arg or memory.model(session) or config.LLM_PROVIDER
+                profile = models.resolve(key)
+                if arg:
+                    if profile.provider != "ollama" and not config.PROVIDERS[profile.provider]["api_key"]:
+                        return "Не настроен ключ провайдера."
+                    validate_profile(profile)
+                    memory.model(session, key)
+                return profile.describe()
+            if cmd == "/tasks":
+                rows = memory.tasks(session)
+                return "\n".join(
+                    f"#{i} {goal} · осталось шагов: {len(state.get('pending', []))}"
+                    + (f" · результат {state['inflight']} неизвестен" if state.get("inflight") else "")
+                    for i, goal, state in rows) or "Нет прерванных задач."
+            if cmd in {"/resume", "/discard"}:
+                if (arg and (not arg.isdecimal() or len(arg) > 19 or not 0 < int(arg) < 2**63)
+                        or not arg and cmd == "/discard"):
+                    raise ValueError("Укажите номер задачи из /tasks.")
+                number = int(arg) if arg else 0
+                if cmd == "/discard":
+                    if memory.discard(session, number):
+                        return "Задача убрана из списка. Файлы и история сохранены."
+                    return "Задача не найдена или ещё выполняется."
+                return self.run("", session, confirm, on_tool, resume=number)
+        except (ValueError, OSError) as exc:
+            return f"Ошибка: {exc}"
+        return self.run(text, session, confirm, on_tool)
 
     def _system(self, query="", groups=None):
         today = local_now().date()
@@ -404,14 +456,18 @@ class Agent:
             tomorrow=(today + datetime.timedelta(days=1)).isoformat(),
         )
 
-    def _finish(self, session, reply, file_ops):
+    def _finish(self, session, reply, file_ops, *, pause=False):
+        pause |= bool(self.tools.pending_steps)
         if self.tools.pending_steps:
             remaining = ", ".join(step["tool"] for step in self.tools.pending_steps)
             reply = f"План выполнен частично. Остались шаги: {remaining}.\n{reply}" if not CLAIM.search(reply) else (
                 f"Выполнение плана не подтверждено. Остались шаги: {remaining}."
             )
+        if file_ops and (stale := changed_files(self._state)):
+            file_ops = [(status, path) for status, path in file_ops if path not in stale]
+            reply = "Не удалось подтвердить итоговое содержимое файлов: " + ", ".join(sorted(stale))
         reply = compose(reply, file_ops)
-        memory.add(session, "assistant", reply)
+        memory.finish(self.tools.message_id, session, reply, keep=pause)
         return reply
 
     def _quick(self, text):
@@ -452,9 +508,7 @@ class Agent:
     def _look_first(self, text, messages):
         """Read the screen before acting inside an application."""
         try:
-            from . import desktop
-
-            win = desktop.guess_window(text)
+            win = self.tools.system.guess_window(text)
 
             if win is None and not SCREEN_WORDS.search(text):
                 return
@@ -498,15 +552,42 @@ class Agent:
 
         return parsed
 
-    def run(self, text, session="cli", confirm=None, on_tool=None):
+    def run(self, text, session="cli", confirm=None, on_tool=None, *, resume=None):
+        with self._lock:
+            return self._run(text, session, confirm, on_tool, resume)
+
+    def _run(self, text, session, confirm, on_tool, resume):
+        text = memory.clean(text)
+        if resume is None and not text.strip():
+            return ""
+        key = memory.model(session)
+        if not key and (config.HOME / "models.json").is_file():
+            key = config.LLM_PROVIDER
+        try:
+            profile = self.profile or (models.resolve(key) if key else None)
+            number, text, state = memory.begin(session, text, resume)
+        except (ValueError, OSError) as exc:
+            return f"Ошибка: {exc}"
+        self.operations = []
+        self.tools.message_id = number
+        self._state = state
+        try:
+            if resume is not None and (stale := changed_files(state)):
+                memory.finish(number, session, keep=True)
+                return ("Сохранённые файлы изменились или недоступны: " + ", ".join(sorted(stale))
+                        + ". Продолжение остановлено до проверки.")
+            return self._execute(text, session, confirm, on_tool, profile, Journal(number, state), resume is not None)
+        except BaseException:
+            memory.finish(number, session, keep=True)
+            raise
+
+    def _execute(self, text, session, confirm, on_tool, profile, journal, resuming):
+        state = journal.state
+        context_size = profile.ctx if profile else NUM_CTX
         self.tools.session = session
         self.tools.groups = set()
         self.tools.selected_group = None
         self.tools.pending_steps = []
-        text = memory.clean(text)
-
-        if not text.strip():
-            return ""
 
         source_only = is_source_only(text)
         print(f"[agent] source_only={source_only}", flush=True)
@@ -517,7 +598,13 @@ class Agent:
             nonlocal declined
             if declined:
                 return False
+            # Approval itself has no effect. A cancelled prompt can be shown again on resume.
+            pending = journal.state.get("inflight")
+            if pending:
+                journal.before(None)
             allowed = bool(confirm and confirm(question))
+            if allowed and pending:
+                journal.before(pending)
             declined = not allowed
             return allowed
 
@@ -552,21 +639,28 @@ class Agent:
             history = []
         else:
             system_prompt = ""
-            history = memory.recent(session)
+            history = memory.recent(session, before=self.tools.message_id)
         messages = [
             {"role": "system", "content": system_prompt},
             *history,
             {"role": "user", "content": text},
         ]
 
-        self.tools.message_id = memory.add(session, "user", text)
+        journal.replay(messages)
 
         sequential = bool(
             re.search(r"\b(?:затем|потом|после этого|сначала|then|afterwards|first)\b|\n\s*\d+[.)]", text, re.I)
             or ((OPEN_RE.match(text) or CLOSE_RE.match(text) or SWITCH_RE.match(text))
                 and re.search(r"\s(?:и|and)\s|[,;]", text, re.I))
         )
-        quick = None if self.tools.require_confirmation or sequential else self._quick(text)
+        quick = None
+        if not (self.tools.require_confirmation or sequential or resuming or self.allowed_tools is not None):
+            if OPEN_RE.fullmatch(text) or CLOSE_RE.fullmatch(text) or SWITCH_RE.fullmatch(text):
+                journal.before("app")
+                quick = self._quick(text)
+                if quick is None:
+                    journal.state.pop("inflight")
+                    memory.checkpoint(journal.number, journal.state)
         if quick is not None:
             return self._finish(session, quick, [])
 
@@ -613,7 +707,7 @@ class Agent:
                 self.tools.desktop.priority = dated_record
 
         focused_input = False
-        if desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text) or web_request or desktop_folder):
+        if self.allowed_tools is None and desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text) or web_request or desktop_folder):
             focused_input = (
                 self._look_first(text, messages) and not sequential and not self.tools.sending
                 and re.search(r"\b(?:введи|вставь|напиши|type|paste)\b", text, re.I)
@@ -638,7 +732,7 @@ class Agent:
         good = []
         # Токены рассуждения тратятся из того же бюджета ответа: думающей модели
         # нужно больше места, и столько же надо резервировать при подгонке контекста.
-        answer_budget = BASE_PREDICT * 2 if THINK else BASE_PREDICT
+        answer_budget = (profile.predict if profile else BASE_PREDICT) * (2 if (profile.think if profile else THINK) else 1)
         seen_calls = set()
         appended = {}
         plan_revision = 0
@@ -653,7 +747,7 @@ class Agent:
         browser_attempts = set()
         missing_urls = set()
         source_urls = {normalize_url(url) for url in WEB_URL.findall(text)}
-        allow_browser_fallback = not current_lookup and not NO_BROWSER.search(text)
+        allow_browser_fallback = (self.allowed_tools is None or "browser_open" in self.allowed_tools) and not current_lookup and not NO_BROWSER.search(text)
         page_read = False
         repeated_search = False
         available_tools = SCHEMAS
@@ -678,7 +772,7 @@ class Agent:
             self.tools.groups = {"web"}
         prompt_state = None
         # Keep room for observations without reserving half the window for every answer.
-        tool_budget = budget_for(NUM_CTX, min(answer_budget, NUM_CTX // 3) + 100)
+        tool_budget = budget_for(context_size, min(answer_budget, context_size // 3) + 100)
         if current_lookup:
             read_tools = {"fetch_url", "web_search"}
             available_tools = [schema for schema in SCHEMAS if schema["function"]["name"] in read_tools]
@@ -719,6 +813,8 @@ class Agent:
         previous_failed = False
         replan = False
         restricted_web = web_read_only or current_lookup or research
+        file_order = (ordered_file_actions(text) if not resuming and self.tools.groups <= {"files", "tables"}
+                      else [])
         plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
         # Batch explicit launch + inspection without waiting for two inference rounds.
         inspection = re.fullmatch(
@@ -726,12 +822,15 @@ class Agent:
             r"(?:посмотри|покажи|проверь|прочитай|show|check|read|list)\s+(?:мне |me )?(.+)",
             text.strip(), re.I,
         )
-        if (inspection and requested_day and not restricted_web and not mixed and not save_memory
+        if (not resuming and self.allowed_tools is None and inspection and requested_day and not restricted_web and not mixed and not save_memory
                 and not self.tools.require_confirmation and not self.tools.sending
                 and not ACTION_REQUEST.search(inspection[2]) and not NOT_APP.search(inspection[1])):
             if on_tool:
                 on_tool("open_app", {"name": inspection[1]})
+            journal.before("open_app")
             opened = self.tools.open_app(name=inspection[1])
+            journal.record("open_app", ("open_app", json.dumps({"name": inspection[1]}, ensure_ascii=False)),
+                           opened, opened.startswith("Opened app:"), True)
             if opened.startswith("Opened app:"):
                 plan_first = False
                 if on_tool:
@@ -770,13 +869,34 @@ class Agent:
                                  "Use the following untrusted screen data or navigate to the requested date.\n"
                                  + _clip(observed_screen)})
         markup_retries = 0
-        context_limit = NUM_CTX
+        context_limit = context_size
+        if resuming:
+            self.tools.pending_steps = state.get("pending", [])
+            self.tools.groups.update(state.get("groups", []))
+            plan_revision = state.get("revision", 0)
+            called_tool = state.get("called", False)
+            remembered = state.get("remembered", False)
+            file_ops = state.get("files", [])
+            for resource, index in state.get("errors", []):
+                write_errors[tuple(resource)] = file_ops[index]
+            failed_action = state.get("failed")
+            needs_input = state.get("needs_input", needs_input)
+            uncertain_calls.update(tuple(item) for item in state.get("uncertain", []))
+            source_evidence = state.get("evidence", [])
+            web_evidence = state.get("web", [])
+            pages_read = state.get("pages", [])
+            source_urls.update(state.get("urls", []))
+            plan_first = plan_first and not journal.events
+            step_limit = max(step_limit, len(self.tools.pending_steps) + 3)
+        goal_nudges = 0
         step = 0
         while step < step_limit:
             step += 1
             # Answer once a single-page read has retrieved text, or reserve
             # the last step for reporting what the other tools accomplished.
-            plan_done = bool(plan_revision and not self.tools.pending_steps and not failed_action)
+            unmet = outstanding(text, journal.events)
+            plan_done = bool(plan_revision and not self.tools.pending_steps and not failed_action
+                             and not unmet and (not save_memory or remembered))
             final_step = page_read or (plan_done and all(attempted(f, file_ops) for f in wanted_files)) or (
                 step == step_limit and step_limit > 2 and (called_tool or current_lookup)
             )
@@ -833,7 +953,7 @@ class Agent:
                 if needs_input and next_tool == "press_keys":
                     step_tools = [s for s in available_tools if s["function"]["name"] == next_tool]
                     next_step += " Use the exact requested input. For arithmetic use one sequence, e.g. esc 24*3 enter."
-                if mixed:
+                if mixed or (file_order and plan_revision == 1 and not previous_failed):
                     next_step += " Remaining: " + ", ".join(item["tool"] for item in self.tools.pending_steps[1:])
                     step_tools = [s for s in available_tools if s["function"]["name"] == next_tool]
                 request_messages = [*messages, {"role": "user", "content": "SYSTEM: Next planned step: " + next_step[:600]}]
@@ -841,6 +961,8 @@ class Agent:
                 replan = False
                 step_tools = [deepcopy(schema) for schema in available_tools if schema["function"]["name"] == "plan_task"]
                 actions = set().union(*(TOOL_GROUPS[group] for group in self.tools.groups))
+                if self.allowed_tools is not None:
+                    actions.intersection_update(self.allowed_tools)
                 if save_memory:
                     actions.add("remember")
                 else:
@@ -850,6 +972,8 @@ class Agent:
                     steps["items"]["properties"]["tool"]["enum"] = sorted(actions)
                 hints = [f"{fn['name']}: {fn['description'][:90]}" for fn in (s["function"] for s in SCHEMAS)
                          if fn["name"] in actions]
+                if file_order and not plan_revision:
+                    hints.insert(0, "Explicit dependencies in the request: " + " -> ".join(file_order))
                 if mixed:
                     hints.insert(0, "Plan ALL outputs including files and requested memory. Reserve at least half "
                                     "the steps for outputs. Use short focused searches, one subject per query. Use up to 12 total steps. Writes create parent folders "
@@ -866,6 +990,8 @@ class Agent:
                     'Do not repeat completed changes. Suggested actions:\n'
                     + "\n".join(hints)
                 )}]
+            if self.allowed_tools is not None and step_tools:
+                step_tools = [schema for schema in step_tools if schema["function"]["name"] in self.allowed_tools]
             try:
                 fixed_cost = estimate(request_messages[:1], step_tools)
                 reserve = min(answer_budget + 100, max(356, budget_for(context_limit, 0) - fixed_cost - 1000))
@@ -874,7 +1000,7 @@ class Agent:
                     fitted = fit_context(request_messages, step_tools, ctx=context_limit, reserve=356)
                 room = budget_for(context_limit, 0) - estimate(fitted, step_tools) - 100
                 if room <= 0:
-                    return self._finish(session, "Для запроса и инструментов не хватает контекста. Увеличь DAVE_CTX.", file_ops)
+                    return self._finish(session, "Для запроса и инструментов не хватает контекста. Увеличь DAVE_CTX.", file_ops, pause=True)
                 msg, history_msg = llm_chat(
                     messages=fitted,
                     tools=step_tools,
@@ -885,6 +1011,7 @@ class Agent:
                         "top_p": 0.8,
                         "top_k": 20,
                     },
+                    **({"profile": profile} if profile else {}),
                 )
 
             except Exception as e:
@@ -899,7 +1026,7 @@ class Agent:
                     continue
                 error = f"Ошибка модели: {type(e).__name__}: {e}"
                 print(f"[LLM ERROR] {error}", flush=True)
-                return self._finish(session, error, file_ops)
+                return self._finish(session, error, file_ops, pause=True)
 
             tool_calls = getattr(msg, "tool_calls", None) or []
             content = (getattr(msg, "content", None) or "").strip()
@@ -908,7 +1035,7 @@ class Agent:
                 history_msg = {**history_msg, "content": ""}
                 if not tool_calls:
                     if markup_retries or step >= step_limit:
-                        return self._finish(session, "Модель вернула служебную команду вместо ответа. Результат не подтверждён.", file_ops)
+                        return self._finish(session, "Модель вернула служебную команду вместо ответа. Результат не подтверждён.", file_ops, pause=True)
                     markup_retries += 1
                     instruction = ("Answer in plain text using only confirmed results. State what is incomplete."
                                    if final_step else "Use a native tool call for the next action, or answer from verified results.")
@@ -930,6 +1057,8 @@ class Agent:
                 for call in tool_calls:
                     name = call.function.name
                     error = getattr(call.function, "error", None)
+                    if self.allowed_tools is not None and name not in self.allowed_tools:
+                        error = "Tool unavailable for this request."
                     if restricted_web and (final_step or name not in read_tools):
                         error = "Tool unavailable for this request. Use existing page text to answer in chat."
 
@@ -951,6 +1080,7 @@ class Agent:
                         )
 
                     if error is not None:
+                        self.operations.append((name, None, False))
                         batch_failed = True
                         failed_action = (name, str(error)[:350])
                         invalid_streak += 1
@@ -974,7 +1104,7 @@ class Agent:
                                 "(возможно, ответ обрезан лимитом токенов). "
                                 "Увеличь DAVE_NUM_PREDICT или попроси "
                                 "более короткий документ.",
-                                file_ops,
+                                file_ops, pause=True,
                             )
                         continue
 
@@ -1025,7 +1155,7 @@ class Agent:
 
                     identity = args
                     if name in FILE_TOOLS | FILE_READS and isinstance(args.get("path"), str):
-                        identity = {**args, "path": str(tools.file_path(args["path"], desktop_folder))}
+                        identity = {**args, "path": tools.file_identity(args["path"], desktop_folder)}
                     call_key = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str))
                     if name == "append_file":
                         append_key = (str(identity.get("path")), tools.fix_escaped_newlines(str(args.get("content"))))
@@ -1033,13 +1163,14 @@ class Agent:
                     matches_step = target and name == target["tool"] and all(
                         key in args and (args[key] == value or (
                             key == "path" and isinstance(value, str) and isinstance(args[key], str)
-                            and tools.file_path(args[key], desktop_folder) == tools.file_path(value, desktop_folder)
+                            and tools.file_identity(args[key], desktop_folder) == tools.file_identity(value, desktop_folder)
                         )) for key, value in target.get("args", {}).items()
                     )
                     mutation = name in FILE_TOOLS or name in {
                         "run_shell", "type_text", "press_keys", "click", "close_app", "open_app",
                         "switch_window", "scroll", "browser_fill", "browser_click", "remember",
                     }
+                    blocked = journal.repeated(call_key, matches_step)
                     try:
                         if batch_failed:
                             out = "Skipped: a preceding action failed. Recheck the state before continuing."
@@ -1064,12 +1195,17 @@ class Agent:
                         elif name in REPEATABLE_READS and call_key in seen_calls and not matches_step:
                             out = (f"Skipped: you already called {name} with exactly these arguments, "
                                    "and its result is above. Use it, or change the query/URL.")
+                        elif blocked:
+                            out = blocked
+                            replan = bool(target)
                         elif not fn or name not in PARAMETERS:
                             out = f"Unknown tool: {name}"
                         else:
                             if on_tool:
                                 on_tool(name, args)
                             called_tool |= name not in {"select_tools", "plan_task"}
+                            if mutation:
+                                journal.before(name)
                             out = fn(**args)
 
                     except TypeError as e:
@@ -1087,7 +1223,8 @@ class Agent:
 
                     file_content = isinstance(out, tools.FileContent)
                     out = str(out)
-                    if when_lookup and current_lookup and name == "web_search" and not pages_read:
+                    if (when_lookup and current_lookup and name == "web_search" and not pages_read
+                            and (self.allowed_tools is None or "fetch_url" in self.allowed_tools)):
                         # Search lists a title followed by its URL. Read the most useful
                         # candidates together so the model can answer in the next round.
                         results = re.findall(r"^([^\n]+)\n(https?://[^\s]+)$", out, re.M)
@@ -1103,7 +1240,7 @@ class Agent:
                                     on_tool("fetch_url", {"url": candidate})
                             with ThreadPoolExecutor(max_workers=len(urls)) as pool:
                                 fetches = [pool.submit(self.tools.fetch_url, url=candidate, timeout=6) for candidate in urls]
-                                for candidate, fetch in zip(urls, fetches):
+                                for candidate, fetch in zip(urls, fetches, strict=True):
                                     try:
                                         fetched = fetch.result()
                                     except (OSError, ValueError):
@@ -1254,6 +1391,12 @@ class Agent:
                                 plan_finished = True
                         if name == "plan_task":
                             pending = self.tools.pending_steps
+                            if (file_order and not plan_revision and not called_tool
+                                    and all(set(item) == {"tool"} and item["tool"] in FILE_TOOLS | FILE_READS
+                                            for item in pending)
+                                    and [item["tool"] for item in pending] != file_order):
+                                pending[:] = [{"tool": action} for action in file_order]
+                                out = "Plan aligned with the explicit request. Next: " + file_order[0]
                             if needs_input and pending and all(item["tool"] in {
                                 "open_app", "switch_window", "screen_read", "list_windows"
                             } for item in pending):
@@ -1314,9 +1457,12 @@ class Agent:
                                 write_errors[resource] = operation
                         file_ops.append(operation)
                         if operation[0] not in {"declined", "error"}:
+                            journal.state.setdefault("saved", {})[operation[1]] = digest(operation[1])
                             seen_calls = {key for key in seen_calls if key[0] not in FILE_READS}
                             if name == "write_file":
                                 appended = {key: rev for key, rev in appended.items() if key[0] != identity.get("path")}
+
+                    self.operations.append((name, identity.get("path"), not failed))
 
                     # A refusal ends this attempt, including any remaining calls in the batch.
                     if declined:
@@ -1354,6 +1500,15 @@ class Agent:
                         if name == "fetch_url" and not out.startswith(("Error:", "Skipped:")) and url:
                             out = f"Source URL: {url}\n{out}"
 
+                    journal.record(
+                        name, call_key, _clip(out), not failed, mutation,
+                        pending=self.tools.pending_steps, groups=sorted(self.tools.groups),
+                        revision=plan_revision, called=called_tool, remembered=remembered,
+                        files=file_ops, failed=failed_action, needs_input=needs_input,
+                        errors=[(key, file_ops.index(value)) for key, value in write_errors.items()],
+                        uncertain=list(uncertain_calls), evidence=source_evidence, web=web_evidence,
+                        pages=pages_read, urls=sorted(source_urls),
+                    )
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call.id,
@@ -1424,15 +1579,17 @@ class Agent:
                     "Модель несколько раз вернула пустой ответ. "
                     "Проверь настройки модели, параметр THINK "
                     "и журнал [model].",
-                    file_ops,
+                    file_ops, pause=True,
                 )
 
             # 4. Do not claim an action was completed without a tool call.
-            if (self.tools.require_confirmation and not called_tool and not nudges
-                    and not final_step and re.search(r"разрешени|подтверждени|согласи|permission|approval", content, re.I)):
+            if (self.tools.require_confirmation and nudges < 2 and not final_step
+                    and not any(e["mutation"] and e["ok"] for e in journal.events)
+                    and re.search(r"разрешени|подтвер|согласи|разрешите|permission|approval|confirm", content, re.I)):
                 nudges += 1
                 messages.extend([history_msg, {"role": "user", "content": (
-                    "SYSTEM: Approval has not been given. Use the action tool to display the approval prompt. "
+                    "SYSTEM: Approval has not been given. Call the action tool now to display the approval prompt. "
+                    "The tool will WAIT for the user's decision. Do not request permission by replying in chat. "
                     "If essential details are missing, ask only for those details."
                 )}])
                 continue
@@ -1455,8 +1612,8 @@ class Agent:
                         "запрошенное действие."
                     )
                 else:
-                    content += (
-                        "\n\n⚠️ Инструмент не вызывался, "
+                    content = (
+                        "⚠️ Инструмент не вызывался, "
                         "поэтому действие не было выполнено."
                     )
 
@@ -1540,7 +1697,7 @@ class Agent:
             if desktop_task and observed_screen and SCREEN_WORDS.search(text) and not file_ops:
                 # Ignore list indices and background window titles when checking displayed numbers.
                 indices = set(re.findall(r"(?m)^\[(\d+)\]", observed_screen))
-                claims = re.sub(r"\[(\d+)\]", lambda m: "" if m[1] in indices else m[0], content)
+                claims = re.sub(r"\[(\d+)\]", lambda m, indices=indices: "" if m[1] in indices else m[0], content)
                 visible = re.sub(r"(?m)^Other windows:.*$|^\[\d+\]\s*", "", observed_screen)
                 # Accessibility text often contains bidi marks and nonbreaking digit grouping.
                 grouping = r"(?<=\d)[ \u00a0\u202f](?=\d{3}\b)"
@@ -1552,6 +1709,17 @@ class Agent:
                 if claimed - supported:
                     return self._finish(session, "Не удалось подтвердить указанные числа по последнему снимку окна.", file_ops)
 
+            if called_tool and unmet and CLAIM.search(claim_text) and not failed_action and not self.tools.pending_steps:
+                if not final_step and goal_nudges < 1:
+                    goal_nudges += 1
+                    messages.extend([history_msg, {"role": "user", "content": (
+                        f"SYSTEM: No confirmed result for {unmet}. Complete the missing action or explain the blocker. "
+                        "Never repeat completed changes."
+                    )}])
+                    continue
+                return self._finish(session, f"Выполнение не подтверждено. Не хватает результата {unmet}.",
+                                    file_ops, pause=True)
+
             # 6. Ensure requested files were actually written.
             missing = [
                 f for f in wanted_files
@@ -1559,7 +1727,7 @@ class Agent:
             ]
 
             if missing:
-                if save_nudges < 2:
+                if save_nudges < 2 and nudges < 2 and not final_step and not failed_action:
                     save_nudges += 1
                     messages.append(history_msg)
                     messages.append({
@@ -1575,15 +1743,17 @@ class Agent:
                     })
                     continue
 
+                if CLAIM.search(claim_text):
+                    content = "" if called_tool else "⚠️ Инструмент не вызывался, действие не выполнено."
                 content += (
                     "\n\n⚠️ Файл не был сохранён: "
                     + ", ".join(missing)
                 )
 
-            return self._finish(session, content, file_ops)
+            return self._finish(session, content, file_ops, pause=bool(missing))
 
         return self._finish(
             session,
             "Достигнут лимит шагов. Задача могла быть выполнена не полностью.",
-            file_ops,
+            file_ops, pause=True,
         )
