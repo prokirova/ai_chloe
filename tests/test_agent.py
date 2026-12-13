@@ -779,3 +779,38 @@ def test_mac_calculator_uses_keypad_for_multiplication(monkeypatch):
     gui.press_keys("esc 357*89 enter", "Calculator")
     assert keys == ["esc", "3", "5", "7", "8", "9", "enter"]
     assert events == [(20, (67, True)), (20, (67, False))]
+
+
+@pytest.mark.parametrize("query", [
+    "открой календарь и посмотри мое расписание на вчера",
+    "Open Planner and list my tasks for 2026-12-12",
+    "Открой Журнал и покажи мне записи за 12 декабря 2026",
+])
+def test_dated_window_prioritizes_complete_native_rows(env, monkeypatch, query):
+    import datetime
+    from dave import desktop
+
+    monkeypatch.setattr(agent_mod, "local_now", lambda: datetime.datetime(2026, 12, 13))
+    monkeypatch.setattr(apps, "open_app", lambda name: f"Opened app: {name}.")
+    gui = env.agent.tools.desktop
+    monkeypatch.setattr(gui, "_activate", lambda window: NS(pid=1, hwnd=1, title="Data", proc="Data"))
+    monkeypatch.setattr(desktop, "_need", lambda: None)
+    monkeypatch.setattr(desktop, "_rect", lambda hwnd: (0, 0, 800, 900))
+    monkeypatch.setattr(desktop, "_windows", lambda: [])
+    monkeypatch.setattr(desktop, "IS_MAC", True)
+    monkeypatch.setattr(desktop, "VISION_MODEL", "")
+    monkeypatch.setattr(desktop, "_screenshot", lambda box: pytest.fail("Unnecessary OCR"))
+    monkeypatch.setattr(agent_mod, "llm_chat", lambda **kw: pytest.fail("Unnecessary inference"))
+    labels = ["Other. 11 December 2026"] * 100 + [
+        "Saturday, 12 December 2026", "Holiday. 12 December 2026, all-day.",
+        "Lecture. Starts on 12 December 2026 at 6:30 PM and ends at 7:30 PM.",
+        "Meeting. Starts on 12 December 2026 at 8:20 PM and ends at 8:20 PM.",
+    ]
+    items = [desktop.Item("statictext", label, 2, i * 6, None) for i, label in enumerate(labels)]
+    monkeypatch.setattr(desktop, "_mac_items", lambda *args: items)
+    result = env.agent.run(query, env.session)
+    assert result.count("• ") == 3
+    assert "Holiday" in result and "18:30–19:30" in result and "20:20" in result
+    assert "Other" not in result and "видимой области" in result
+    assert gui.items[0].text.startswith("Holiday")
+    assert "Partial view" in gui.screen_read()

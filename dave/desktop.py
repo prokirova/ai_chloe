@@ -544,7 +544,7 @@ def _mac_items(pid, box, budget=2.5):
         deadline = time.monotonic() + budget
         queue = [window]
         for element in queue:
-            if time.monotonic() >= deadline or len(output) >= MAX_ITEMS:
+            if time.monotonic() >= deadline or len(output) >= max(250, MAX_ITEMS):
                 break
             role = attribute(element, "AXRole")
             if attribute(element, "AXSubrole") == "AXSecureTextField":
@@ -570,7 +570,7 @@ def _mac_items(pid, box, budget=2.5):
                 continue
             x, y = int(position[0] + size[0] / 2), int(position[1] + size[1] / 2)
             if min(size) > 0 and left <= x < left + width and top <= y < top + height:
-                output.append(Item(role[2:].lower(), str(label)[:120], x, y, None))
+                output.append(Item(role[2:].lower(), str(label)[:500], x, y, None))
     except ImportError:
         pass  # Vision remains available with older desktop installations.
     except Exception as exc:
@@ -616,7 +616,7 @@ def _uia_items(hwnd, box, budget=2.5):
                 if (
                     control_type not in KEEP_UIA
                     or not name
-                    or len(name) > 120
+                    or len(name) > 500
                     or child._element.CurrentIsOffscreen
                 ):
                     continue
@@ -888,7 +888,7 @@ def _vision(question):
 # Combining and locating screen elements
 # ---------------------------------------------------------------------------
 
-def _merge(uia, ocr):
+def _merge(uia, ocr, priority=None):
     items = list(uia)
 
     for element in ocr or []:
@@ -905,7 +905,10 @@ def _merge(uia, ocr):
             items.append(element)
 
     items.sort(key=lambda item: (item.y // 12, item.x))
-    return items[:MAX_ITEMS]
+    # Rank before applying the display budget. Keep click indices in displayed order.
+    if priority:
+        items.sort(key=lambda item: not priority(item.text))
+    return items
 
 
 def _locate(query, items):
@@ -987,6 +990,7 @@ def _locate(query, items):
 
 class Desktop:
     def __init__(self):
+        self.priority = None
         self.reset()
 
     def reset(self):
@@ -995,6 +999,7 @@ class Desktop:
         self.launched = ""
         self.items = []
         self.last_key_count = 0
+        self.matches = []
 
     def _target_window(self, name=""):
         windows = _windows()
@@ -1114,6 +1119,7 @@ class Desktop:
     def screen_read(self, window="", question=""):
         _need()
 
+        self.matches = []
         selected = self._activate(window)
         time.sleep(0.2)
 
@@ -1123,10 +1129,16 @@ class Desktop:
             return f"Window '{selected.title}' is not visible on screen."
 
         uia = _mac_items(selected.pid, box) if IS_MAC else _uia_items(selected.hwnd, box)
-        scale = _screenshot(box)
-        ocr = _ocr_items(box, scale)
+        # Keep complete native labels together. OCR often splits rows into unrelated words.
+        if self.priority:
+            self.matches = [i.text for i in sorted(uia, key=lambda i: (i.y, i.x)) if self.priority(i.text)]
+        ocr = None
+        if not self.matches or VISION_MODEL:
+            scale = _screenshot(box)
+            ocr = _ocr_items(box, scale)
 
-        self.items = _merge(uia, ocr)
+        items = _merge(uia, ocr, self.priority)
+        self.items = items[:MAX_ITEMS]
 
         others = [
             item for item in _windows()
@@ -1138,7 +1150,7 @@ class Desktop:
             f"ACTIVE WINDOW: '{selected.title}' ({selected.proc})"
         ]
 
-        if others:
+        if others and not self.matches:
             output.append(
                 f"Other windows: {_describe_windows(others, 6)}"
             )
@@ -1159,11 +1171,13 @@ class Desktop:
             for index, item in enumerate(self.items, 1):
                 kind = "" if item.kind == "text" else f"{item.kind} "
                 output.append(
-                    f"[{index}] {kind}'{item.text[:90]}'"
+                    f"[{index}] {kind}'{item.text[:500]}'"
                 )
 
-        result = "\n".join(output)[:3700]
-
+        result = "\n".join(output)
+        if len(items) > len(self.items) or len(result) > 3700:
+            result = result[:3700].rsplit("\n", 1)[0] if len(result) > 3700 else result
+            result += "\n[Partial view: some items omitted. Never infer absence or completeness.]"
         return result
 
     def click(

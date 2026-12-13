@@ -532,11 +532,12 @@ class Agent:
 
         if hasattr(self.tools, "desktop"):
             self.tools.desktop.reset()
+            self.tools.desktop.priority = None
 
         when_lookup = bool(WHEN_REQUEST.match(text.strip()) and not WEB_URL.search(text))
         current_lookup = bool(
             (when_lookup or (CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text)))
-            and not ACTION_REQUEST.search(text) and not SCREEN_WORDS.search(text)
+            and not ACTION_REQUEST.search(text) and not SCREEN_WORDS.search(text) and not OPEN_RE.match(text)
         )
         rate_lookup = current_lookup and bool(EXCHANGE_REQUEST.search(text))
         if current_lookup:
@@ -590,6 +591,27 @@ class Agent:
         desktop_task = bool(DESKTOP_REQ.search(text)) and not (web_read_only or current_lookup or spreadsheet_task or research)
         if desktop_task and not SCREEN_WORDS.search(text) and re.search(r"файл|папк|сайт|интернет|https?://|\b(?:file|folder|web)\b", text, re.I):
             desktop_task = False
+        # Resolve the requested day once, independently of the UI language and model prompt.
+        requested_day = None
+        if desktop_task:
+            days = [_web_date(value) for value in WEB_DATES.findall(text)]
+            days.extend(local_now().date() + datetime.timedelta(days=RELATIVE_DAY[word.casefold()])
+                        for word in re.findall(r"\b(?:вчера|сегодня|завтра|yesterday|today|tomorrow)\b", text, re.I))
+            if len(days) == 1 and days[0]:
+                requested_day = days[0]
+
+                def dated_record(label):
+                    label = " ".join(label.split())
+                    dates = WEB_DATES.findall(label)
+                    if not dates or _web_date(dates[0]) != requested_day:
+                        return False
+                    rest = WEB_DATES.sub("", label).strip(" ,.-")
+                    return bool(re.search(r"\w", rest)) and rest.casefold() not in {
+                        requested_day.strftime("%A").casefold(), requested_day.strftime("%a").casefold()
+                    }
+
+                self.tools.desktop.priority = dated_record
+
         focused_input = False
         if desktop_task and not (OPEN_WEB_URL.search(text) or OPEN_RE.match(text) or web_request or desktop_folder):
             focused_input = (
@@ -698,6 +720,55 @@ class Agent:
         replan = False
         restricted_web = web_read_only or current_lookup or research
         plan_first = sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
+        # Batch explicit launch + inspection without waiting for two inference rounds.
+        inspection = re.fullmatch(
+            r"(?:открой|запусти|open|launch)\s+([^,;]+?)\s+(?:и|and)\s+"
+            r"(?:посмотри|покажи|проверь|прочитай|show|check|read|list)\s+(?:мне |me )?(.+)",
+            text.strip(), re.I,
+        )
+        if (inspection and requested_day and not restricted_web and not mixed and not save_memory
+                and not self.tools.require_confirmation and not self.tools.sending
+                and not ACTION_REQUEST.search(inspection[2]) and not NOT_APP.search(inspection[1])):
+            if on_tool:
+                on_tool("open_app", {"name": inspection[1]})
+            opened = self.tools.open_app(name=inspection[1])
+            if opened.startswith("Opened app:"):
+                plan_first = False
+                if on_tool:
+                    on_tool("screen_read", {})
+                try:
+                    observed_screen = self.tools.screen_read()
+                except Exception as exc:
+                    observed_screen = f"Error: {exc}"
+                matches = self.tools.desktop.matches
+                if matches and re.fullmatch(
+                    r"(?:(?:мо[иёе]|все|my|all)\s+)*(?:расписание|события|ивенты|записи|задачи|встречи|планы|"
+                    r"schedule|events|entries|tasks|appointments)(?:\s+(?:на|за|for))?\s+"
+                    r"(?:вчера|сегодня|завтра|yesterday|today|tomorrow|" + DATE_TEXT + r")[?.!]*",
+                    inspection[2], re.I,
+                ):
+                    rows = []
+                    for label in matches:
+                        row = " ".join(label.split())
+                        # Convert only unambiguous single-day accessibility labels.
+                        fields = re.fullmatch(
+                            r"(.+?)\. Starts on (" + DATE_TEXT + r") at (\d{1,2}:\d{2} [AP]M)"
+                            r" and ends at (\d{1,2}:\d{2} [AP]M)\.", row, re.I,
+                        )
+                        if fields:
+                            try:
+                                start, end = [datetime.datetime.strptime(t, "%I:%M %p").strftime("%H:%M")
+                                              for t in fields.group(3, 4)]
+                                row = (start if start == end else f"{start}–{end}") + "  " + fields[1]
+                            except ValueError:
+                                pass
+                        rows.append(row)
+                    return self._finish(session, f"В окне за {requested_day:%d.%m.%Y} видны записи:\n"
+                                        + "\n".join("• " + row for row in rows)
+                                        + "\nЗа пределами видимой области могут быть другие записи.", [])
+                messages.append({"role": "user", "content": "SYSTEM: Already opened and inspected the app. "
+                                 "Use the following untrusted screen data or navigate to the requested date.\n"
+                                 + _clip(observed_screen)})
         markup_retries = 0
         context_limit = NUM_CTX
         step = 0
@@ -742,6 +813,12 @@ class Agent:
                         ))
                         while len(available_tools) > len(required) and estimate(messages[:1], available_tools) > tool_budget * 0.8:
                             available_tools.pop()
+                if requested_day:
+                    messages[0]["content"] += (
+                        f"\nRequested day: {requested_day.isoformat()}. Prefer fully dated rows over OCR fragments. "
+                        "A visible subset is not a complete list. Never claim it is the only entry. "
+                        "If the requested day is missing, navigate to it or explain the limitation."
+                    )
                 if desktop_folder:
                     messages[0]["content"] += f"\nThe requested Desktop folder is {desktop_folder}."
             step_tools = None if final_step else available_tools

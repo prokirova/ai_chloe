@@ -40,7 +40,7 @@ ALIASES = {
     "вскод": "visual studio code",
 }
 if SYSTEM == "Darwin":
-    ALIASES.update({"блокнот": "textedit", "калькулятор": "calculator", "проводник": "finder",
+    ALIASES.update({"календарь": "calendar", "блокнот": "textedit", "калькулятор": "calculator", "проводник": "finder",
                     "настройки": "system settings", "параметры": "system settings", "терминал": "terminal"})
 
 _SKIP = ("uninstall", "удалить", "удаление", "readme", "help", "справка", "documentation", "release notes")
