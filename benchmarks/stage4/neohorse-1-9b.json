@@ -1,0 +1,62 @@
+{
+  "model": "NeoHorse-1-9B",
+  "results": [
+    {
+      "name": "plan",
+      "ok": true,
+      "seconds": 111.36,
+      "operations": []
+    },
+    {
+      "name": "debug",
+      "ok": true,
+      "seconds": 81.45,
+      "operations": [
+        "run_tests"
+      ]
+    },
+    {
+      "name": "build",
+      "ok": true,
+      "seconds": 127.77,
+      "operations": [
+        "edit_code",
+        "edit_code",
+        "run_tests"
+      ]
+    },
+    {
+      "name": "rollback",
+      "seconds": 0.02,
+      "ok": true
+    },
+    {
+      "name": "review",
+      "ok": true,
+      "seconds": 54.47,
+      "operations": []
+    },
+    {
+      "name": "delegate",
+      "ok": true,
+      "seconds": 30.88,
+      "operations": []
+    },
+    {
+      "name": "new_module",
+      "ok": true,
+      "seconds": 91.5,
+      "operations": [
+        "edit_code",
+        "edit_code",
+        "run_tests"
+      ]
+    },
+    {
+      "name": "remove_new_module",
+      "seconds": 0.02,
+      "ok": true
+    }
+  ],
+  "passed": true
+}

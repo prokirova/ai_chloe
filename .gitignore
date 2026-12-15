@@ -16,4 +16,5 @@ Thumbs.db
 
 ROADMAP.md
 .stage3/
+.stage4/
 /models/*.gguf

@@ -1,10 +1,25 @@
-# Chloe AI 0.4.5 · Agent Stability
+# Chloe AI 0.5.0 · Coding Agent · Alpha
 
-Локальный ассистент для Windows и macOS. Python-пакет и переменные окружения сохраняют имя dave.
+Локальный ассистент и агент для работы с репозиториями на Windows и macOS. Имя пакета Python — `dave`.
 
+- [Работа с проектами, тестами и откатом](STAGE4.md)
 - [Установка, смена моделей и восстановление задач](STAGE3.md)
-- [Результаты OCC-4B, Ornith и NeoHorse на Windows](benchmarks/README.md)
+- [Проверка режима программирования на реальных моделях](benchmarks/stage4/README.md)
+- [Сравнение OCC-4B, Ornith и NeoHorse на Stage 3](benchmarks/README.md)
 - [Как воспроизвести сравнение моделей](STAGE3.md#benchmark)
+
+## Coding Agent
+
+После обновления с 0.4.x активируйте окружение Chloe и обновите зависимости.
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m dave code .
+```
+
+Точка обозначает текущий каталог. Можно указать путь к другому репозиторию или в обычном чате выполнить `/project путь`. Сначала откроется Plan. Попробуйте `/plan Изучи устройство проекта и предложи план исправления`, затем `/build Выполни план и прогони тесты`. Для проверки результата используйте `/diff`, для возврата к исходным файлам — `/rollback`. Список команд открывается через `/help`.
+
+Для тестов и терминала выбирайте только доверенные проекты. Дочерние процессы работают с правами пользователя. Подробности приведены в [описании разрешений](STAGE4.md#разрешения).
 
 ## Windows
     .\setup.ps1
@@ -46,7 +61,7 @@ it keeps relevant excerpts of earlier messages and condenses completed tool exch
     pytest
 Tests run in a throw-away home folder and never touch ~/.dave or your workspace.
 
-## Safety
+## Safety in personal assistant mode
 - Creating files, appending text, and editing Excel cells proceed directly unless you ask for confirmation. Replacing a whole file, shell commands, and risky actions such as clicking "buy/send/submit" ask first.
 - Files are limited to your home folder; ~/.ssh, ~/.aws, keychains etc. are blocked.
 - Overwriting an existing file is labelled OVERWRITE in the confirmation; Telegram attachments get a unique safe name in `inbox/`.

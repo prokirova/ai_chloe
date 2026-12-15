@@ -1,0 +1,70 @@
+{
+  "model": "OCC-4B",
+  "results": [
+    {
+      "name": "plan",
+      "ok": true,
+      "seconds": 15.19,
+      "operations": [
+        "read_code",
+        "read_code",
+        "read_code"
+      ]
+    },
+    {
+      "name": "debug",
+      "ok": true,
+      "seconds": 7.77,
+      "operations": [
+        "run_tests"
+      ]
+    },
+    {
+      "name": "build",
+      "ok": true,
+      "seconds": 10.06,
+      "operations": [
+        "edit_code",
+        "edit_code",
+        "run_tests"
+      ]
+    },
+    {
+      "name": "rollback",
+      "seconds": 0.02,
+      "ok": true
+    },
+    {
+      "name": "review",
+      "ok": true,
+      "seconds": 5.56,
+      "operations": [
+        "read_code"
+      ]
+    },
+    {
+      "name": "delegate",
+      "ok": true,
+      "seconds": 2.33,
+      "operations": [
+        "child.read_code"
+      ]
+    },
+    {
+      "name": "new_module",
+      "ok": true,
+      "seconds": 9.78,
+      "operations": [
+        "edit_code",
+        "edit_code",
+        "run_tests"
+      ]
+    },
+    {
+      "name": "remove_new_module",
+      "seconds": 0.03,
+      "ok": true
+    }
+  ],
+  "passed": true
+}

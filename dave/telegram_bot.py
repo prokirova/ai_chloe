@@ -4,18 +4,45 @@ import queue
 import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from telegram.ext import Application, MessageHandler, filters
 
 from .agent import Agent
 from .answers import is_yes
 from .attachments import safe_attachment_path  # noqa: F401  (re-exported)
-from .config import TELEGRAM_ALLOWED_ID, TELEGRAM_TOKEN, WHISPER_MODEL, WORKDIR
+from .config import TELEGRAM_ALLOWED_ID, TELEGRAM_TOKEN, TELEGRAM_PROJECT, WHISPER_MODEL, WORKDIR
 
 agent = Agent()
 pool = ThreadPoolExecutor(1)  # one worker thread: the browser must stay on a single thread
 pending: dict[int, queue.Queue] = {}
+projects = {}
 _whisper = None
+
+
+def dispatch(text, chat, kind, confirm):
+    session = f"tg{chat}"
+    if kind == "text" and text.strip().split(maxsplit=1)[:1] == ["/project"]:
+        if chat != TELEGRAM_ALLOWED_ID or not TELEGRAM_PROJECT:
+            return "Для /project нужен личный чат и локально заданный DAVE_TELEGRAM_PROJECT."
+        if not Path(TELEGRAM_PROJECT).is_absolute():
+            return "В DAVE_TELEGRAM_PROJECT укажите абсолютный путь к проекту."
+        if text.strip() != "/project":
+            return "В Telegram доступен только настроенный проект. Откройте его через /project."
+        if chat not in projects:
+            from .coding.project import Project
+            projects[chat] = Project(TELEGRAM_PROJECT, session=session, confirm=confirm)
+        return projects[chat].command("/project") + "\n/help · /close"
+    if chat in projects:
+        if kind != "text":
+            return "В режиме проекта доступны текстовые команды."
+        if text.strip() == "/close":
+            projects.pop(chat).close()
+            return "Проект закрыт."
+        project = projects[chat]
+        project.confirm = confirm
+        return project.command(text)
+    return (agent.command if kind == "text" else agent.run)(text, session, confirm)
 
 
 def transcribe(path: str) -> str:
@@ -43,6 +70,9 @@ async def _handle(update, ctx):
     loop = asyncio.get_running_loop()
     msg = update.message
     kind = "voice" if msg.voice else "audio" if msg.audio else "document" if msg.document else "text" if msg.text else "other"
+    if chat in projects and kind != "text":
+        await msg.reply_text("В режиме проекта доступны текстовые команды.")
+        return
     print(f"[dave] message from {chat}: {kind}", flush=True)
 
     voice = msg.voice or msg.audio
@@ -96,8 +126,10 @@ async def _handle(update, ctx):
     def confirm(question: str) -> bool:
         q = queue.Queue()
         pending[chat] = q
-        asyncio.run_coroutine_threadsafe(ctx.bot.send_message(chat, f"⚠️ {question}\n\nReply yes / no"), loop).result()
         try:
+            for i in range(0, len(question), 3500):
+                asyncio.run_coroutine_threadsafe(ctx.bot.send_message(chat, question[i:i+3500]), loop).result()
+            asyncio.run_coroutine_threadsafe(ctx.bot.send_message(chat, "⚠️ Reply yes / no"), loop).result()
             ans = q.get(timeout=300)
         except queue.Empty:
             ans = "no"
@@ -105,7 +137,7 @@ async def _handle(update, ctx):
             pending.pop(chat, None)
         return is_yes(ans)
 
-    reply = await loop.run_in_executor(pool, lambda: (agent.command if kind == "text" else agent.run)(text, f"tg{chat}", confirm))
+    reply = await loop.run_in_executor(pool, lambda: dispatch(text, chat, kind, confirm))
     for i in range(0, len(reply), 4000):
         await msg.reply_text(reply[i:i + 4000])
 
@@ -127,4 +159,9 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(MessageHandler(filters.TEXT | filters.VOICE | filters.AUDIO | filters.Document.ALL, handle))
     print("Telegram bot running. Ctrl+C to stop.")
-    app.run_polling()
+    try:
+        app.run_polling()
+    finally:
+        for project in projects.values():
+            project.close()
+        projects.clear()

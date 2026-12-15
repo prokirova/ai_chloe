@@ -56,7 +56,7 @@ if (Test-Path ".venv\Scripts\python.exe") {
 }
 $python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 & $python -m pip install -U pip
-& $python -m pip install -r requirements.txt -r requirements-desktop.txt
+& $python -m pip install -r requirements-dev.txt -r requirements-desktop.txt
 if ($LASTEXITCODE -ne 0) { throw "Installation of required packages failed." }
 & $python -m playwright install chromium
 if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed." }
@@ -91,3 +91,4 @@ if (-not (Test-Path ".env")) {
 
 Write-Host ""
 Write-Host "Done. Start chatting with:  .\.venv\Scripts\Activate.ps1 ; python -m dave"
+Write-Host "Open a project with .\.venv\Scripts\python.exe -m dave code ."

@@ -22,6 +22,7 @@ WORKDIR.mkdir(parents=True, exist_ok=True)
 WHISPER_MODEL = os.getenv("DAVE_WHISPER", "small")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_ALLOWED_ID = int(os.getenv("TELEGRAM_ALLOWED_ID") or 0)
+TELEGRAM_PROJECT = os.getenv("DAVE_TELEGRAM_PROJECT", "").strip()
 THINK = os.getenv("DAVE_THINK", "0") == "1"  # 1 = let the model reason first (slower, better tool use)
 NUM_CTX = int(os.getenv("DAVE_CTX", "8192"))  # context window in tokens
 BASE_PREDICT = int(os.getenv("DAVE_NUM_PREDICT", "2048"))  # max tokens in one answer without thinking

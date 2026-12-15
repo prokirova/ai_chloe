@@ -36,7 +36,7 @@ def main():
 
 def _loop():
     agent = Agent()
-    print("Chloe · /model /models /hardware /permissions /tasks /resume [id] /discard <id> /new  /facts  /forget <id>  /multi  /quit")
+    print("Chloe · /project [path] /model /models /hardware /permissions /tasks /resume [id] /discard <id> /new  /facts  /forget <id>  /multi  /quit")
     while True:
         try:
             text = read_input("\nyou > ").strip()
@@ -46,6 +46,11 @@ def _loop():
         except EOFError:
             break
         if not text:
+            continue
+        if text.split()[0] == "/project":
+            from .coding.cli import main as project_main
+            parts = text.split(maxsplit=1)
+            project_main(["--", parts[1].strip('"') if len(parts) == 2 else "."])
             continue
         if text == "/multi":  # several lines as ONE request; finish with /send (or /cancel)
             lines = []

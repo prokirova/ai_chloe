@@ -255,7 +255,7 @@ def _response(raw, turn, provider, truncated=False):
     history = {"role": "assistant", "content": content}
     if history_calls:
         history["tool_calls"] = history_calls
-    return SimpleNamespace(content=content, tool_calls=calls,
+    return SimpleNamespace(content=content, tool_calls=calls, truncated=truncated,
                            thinking=getattr(raw, "thinking", None) or getattr(raw, "reasoning_content", None)), history
 
 
@@ -290,6 +290,43 @@ def _complete_zai(create, request):
             time.sleep(wait)
 
 
+def _local_stream(create, request, turn):
+    """Read local inference incrementally, releasing no calls until a complete finish event."""
+    text = []
+    parts = {}
+    finish = None
+    stream = create(**request, stream=True)
+    try:
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            delta = choice.delta
+            if delta and delta.content:
+                text.append(delta.content)
+            for call in getattr(delta, "tool_calls", None) or ():
+                if not isinstance(call.index, int) or not 0 <= call.index < 64:
+                    raise ValueError("Неверный индекс функции в потоке.")
+                item = parts.setdefault(call.index, SimpleNamespace(
+                    id=None, function=SimpleNamespace(name="", arguments="")))
+                if call.id:
+                    if item.id and item.id != call.id:
+                        raise ValueError("Идентификатор вызова изменился во время генерации.")
+                    item.id = call.id
+                if call.function:
+                    item.function.name += call.function.name or ""
+                    item.function.arguments += call.function.arguments or ""
+            if choice.finish_reason:
+                finish = choice.finish_reason
+                break
+    finally:
+        stream.close()
+    if finish not in {"stop", "tool_calls", "length"} or set(parts) != set(range(len(parts))):
+        raise ValueError("Получен неполный ответ llama.cpp. Вызовы не выполнены.")
+    raw = SimpleNamespace(content="".join(text), tool_calls=[parts[i] for i in range(len(parts))])
+    return _response(raw, turn, "llama", finish == "length")
+
+
 def _chat_openai_compatible(messages, tools, options, profile=None):
     global _client, _client_key
 
@@ -318,7 +355,7 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
                 base_url=spec["base_url"],
                 api_key=spec["api_key"],
                 timeout=180.0,
-                **({"max_retries": 0} if provider == "zai" else {}),
+                **({"max_retries": 0} if provider == "zai" or (profile and profile.gguf) else {}),
             )
             _client_key = client_key
         client = _client
@@ -372,6 +409,8 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
         request["tools"] = tools
 
     create = client.chat.completions.create
+    if profile and profile.gguf and options.get("stream_local"):
+        return _local_stream(create, request, len(messages))
     response = _complete_zai(create, request) if provider == "zai" else create(**request)
 
     if not response.choices:

@@ -19,7 +19,7 @@ fi
 [ -d .venv ] || "$PY" -m venv .venv
 source .venv/bin/activate
 pip install -U pip
-pip install -r requirements.txt -r requirements-desktop.txt
+pip install -r requirements-dev.txt -r requirements-desktop.txt
 playwright install chromium
 
 # Voice transcription is optional: a failure here must not break the install.
@@ -42,3 +42,4 @@ fi
 
 echo
 echo "Done. Start chatting with:  source .venv/bin/activate && python -m dave"
+echo "Open a project with .venv/bin/python -m dave code ."
