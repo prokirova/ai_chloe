@@ -109,7 +109,7 @@ class Project:
         if profile.provider == "llama":
             from ..llm import validate_profile
 
-            validate_profile(profile)
+            return validate_profile(profile)
         return profile
 
     def write(self, changes, label, checkpoint=None, *, before_write=None, rules=None):
@@ -190,7 +190,7 @@ class Project:
 
             profile = models.resolve(arg or self.model)
             if arg:
-                validate_profile(profile)
+                profile = validate_profile(profile)
                 memory.model(self.session, arg)
                 self.model = arg
             return profile.describe()

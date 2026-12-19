@@ -12,6 +12,7 @@ from .. import context, llm, memory
 from . import intelligence
 from .edits import parse_patch, replacement
 from .project import Declined
+from .reads import READ_TARGET, SINGLE_READ, TOOL_MARKUP, ReadProgress, needs_history
 from .workspace import fingerprint, shorten
 
 
@@ -71,7 +72,7 @@ DELEGATE = tool(
     "task",
 )
 MODE = {
-    "plan": "Read-only. Investigate the project and dependencies. Propose an actionable plan with paths and checks. Never perform changes.",
+    "plan": "Read-only. Investigate the project and dependencies. Propose an actionable plan with paths and checks. Never perform changes. For requested edits, suggest /build. Avoid rereading the same lines.",
     "review": "Read-only code review. Prioritize actual bugs or regressions in the diff. Give severity, path:line, impact and a fix. Distinguish findings from missing coverage.",
     "debug": "Diagnose the failure. Inspect code and traces, run tests if needed, explain the cause with evidence and propose a fix. No edits.",
     "build": "Make requested changes now with edit_code. Preserve unrelated edits. Never weaken tests. Use run_tests after edits. Inspect failures and repair the cause before finishing. Don't claim completion without verified changes.",
@@ -128,6 +129,7 @@ class CodingRun:
         self.rules = {}
         self.sent_rules = None
         self.calls = Counter()
+        self.reads = ReadProgress()
         self.applied = set()
         self.delegated = 0
         self.last_test = None
@@ -187,6 +189,9 @@ class CodingRun:
 
     def _seed(self):
         self.rules = self.ws.rules()
+        if self.mode in {"plan", "review"} and SINGLE_READ.search(self.goal) and READ_TARGET.search(self.goal):
+            # The requested excerpt is the evidence. Do not mix in a diff or unrelated file tails.
+            return "Read the specified range once. Base your answer only on the numbered lines returned."
         tree = self.ws.overview(limit=100)
         context_data = ["Project files:\n" + shorten(tree, 2000)]
         if self.mode in ("debug", "build"):
@@ -398,7 +403,7 @@ class CodingRun:
         fitted = context.fit_context(messages, tools, ctx=ctx, reserve=reserve)
         if not any(m["role"] == "user" and self.goal in m["content"] for m in fitted):
             # Preserve every user constraint even if the seed or tool history was compacted.
-            recent = next((m["content"] for m in reversed(messages) if m["role"] in ("user", "tool")), "")
+            recent = next((m["content"] for m in reversed(messages) if m["role"] == "tool"), "")
             fixed = [messages[0], {"role": "user", "content": self.goal}]
             space = context.budget_for(ctx, reserve) - context.estimate(fixed, tools) - 100
             if space < 80:
@@ -408,11 +413,12 @@ class CodingRun:
         room = context.budget_for(ctx, 0) - context.estimate(fitted, tools) - 100
         if room < 128:
             raise ValueError("Не помещаются инструкции, контекст и инструменты. Увеличьте ctx профиля.")
+        self.reads.observe(fitted)
         return llm.chat(
             fitted,
             tools,
             {
-                "temperature": 0.1,
+                "temperature": 0.0 if not tools and self.mode in {"plan", "review"} else 0.1,
                 "top_p": 0.85,
                 "top_k": 20,
                 "num_ctx": ctx,
@@ -424,23 +430,33 @@ class CodingRun:
 
     def loop(self):
         messages = [{"role": "system", "content": ""}]
-        if not self.child:
+        if not self.child and needs_history(self.goal):
             messages += memory.recent(self.project.session, n=6, before=self.number)
         messages.append({"role": "user", "content": self._seed() + "\n\nUser task:\n" + self.goal})
         nudges = 0
         blocked = False
+        readonly = self.mode in {"review", "plan"}
+        single_read = readonly and SINGLE_READ.search(self.goal)
+        target = READ_TARGET.search(self.goal) if single_read else None
+        attempted_read = False
+        tools = [t for t in self.tools if t["function"]["name"] == "read_code"] if single_read else self.tools
+        answer_only = False
+        retried_markup = False
         budget = 8 if self.child else 24
         for step in range(budget):
-            final = step == budget - 1
+            final = answer_only or step == budget - 1
             if final:
                 messages.append(
                     {
                         "role": "user",
-                        "content": "SYSTEM: Summarize verified results and what remains unfinished.",
+                        "content": "SYSTEM: Answer the current user task now using the evidence above. "
+                        "No more tools or tool markup. Explain only what was asked, once per item. "
+                        "For variables distinguish initialization before a loop from updates inside it. "
+                        "Give line numbers or thresholds only if requested. Quote guards exactly when relevant.",
                     }
                 )
             try:
-                response, history = self._chat(messages, [] if final else self.tools)
+                response, history = self._chat(messages, [] if final else tools)
             except Exception as exc:
                 return f"Ошибка модели — {shorten(str(exc), 600)}", False
             if getattr(response, "truncated", False) and not response.tool_calls:
@@ -456,30 +472,48 @@ class CodingRun:
                 continue
             if response.tool_calls:
                 if final:
-                    break
+                    return "Модель запросила инструмент вместо итогового ответа.", False
                 messages.append(history)
-                batch_failed = False
+                # Each model response starts a fresh batch. Failure skips only its remaining calls.
+                batch_failed = False  # Reset only at the start of a new batch, never by a successful call.
                 for call in response.tool_calls:
                     fn = call.function
                     key = (fn.name, json.dumps(fn.arguments, sort_keys=True, ensure_ascii=False))
-                    self.calls[key] += 1
+                    self.calls[key] += 1  # Count attempts with the same name and arguments across the task.
                     try:
                         if batch_failed:
                             raise ValueError("Предыдущий вызов не выполнен. Перепроверьте состояние.")
                         if fn.error:
                             raise ValueError(fn.error)
-                        if self.calls[key] > 4 + self.test_count:
-                            raise Declined("Остановлен повторяющийся вызов.")
-                        if key in self.applied:
+                        if single_read and (attempted_read or fn.name != "read_code"):
+                            result = "Skipped. The user limited this task to one read."
+                            self.reads.stalls += 1
+                        elif target and (
+                            fn.arguments.get("path") != target[1]
+                            or fn.arguments.get("start", 1) != int(target[2])
+                            or fn.arguments.get("end") != int(target[3])
+                        ):
+                            raise ValueError(f"Запрошен {target[1]}, строки {target[2]}–{target[3]}.")
+                        elif fn.name == "read_code" and self.reads.duplicate(self.ws, fn.arguments):
+                            result = "Already visible above. Use the earlier result or request missing lines."
+                            self.reads.stalls += 1
+                        elif self._check_repeat(key):
                             result = "Already applied. Do not repeat this edit."
                         else:
-                            if self.calls[key] > 2 and fn.name != "run_tests":
-                                raise ValueError("Повтор без прогресса. Смените подход.")
+                            if single_read:
+                                attempted_read = True
                             result = self.perform(fn.name, fn.arguments)
+                            if fn.name == "read_code":
+                                path = fn.arguments["path"]
+                                self.reads.record(call.id, path, self.seen[path], shorten(result, 7000))
+                            else:
+                                self.reads.other_result(fn.name, result)
                             if fn.name in {"edit_code", "apply_patch"}:
                                 self.applied.add(key)
-                        blocked = False
+                            blocked = False  # Only a successful operation clears a previous failure.
                     except ERRORS as exc:
+                        if not batch_failed and fn.name == "read_code":
+                            self.reads.stalls += 1
                         if self.state.get("inflight"):
                             raise Declined(
                                 f"Запись прервана — {exc}. Проверьте /checkpoints и /diff."
@@ -487,7 +521,7 @@ class CodingRun:
                         result = f"Error: {exc}"
                         self._failed_edit(fn)
                         batch_failed = True
-                        blocked = True
+                        blocked = True  # Prevent a success report until a later call succeeds.
                     path = fn.arguments.get("path", "") if isinstance(fn.arguments, dict) else ""
                     notes = self.state["notes"]
                     notes.append(shorten(f"{fn.name} {path} — {result}", 700))
@@ -501,9 +535,28 @@ class CodingRun:
                             "content": shorten(result, 7000),
                         }
                     )
+                if attempted_read and not self.reads.sources:
+                    return "Не удалось прочитать файл. " + self.state["notes"][-1], False
+                if attempted_read or self.reads.stalls >= 2:
+                    answer_only = True
                 continue
 
             text = (response.content or "").strip()
+            if TOOL_MARKUP.match(text):
+                if retried_markup or step == budget - 1:
+                    return "Модель вернула разметку вызова вместо ответа.", False
+                retried_markup = True
+                answer_only = True
+                continue
+            if single_read and not self.reads.sources:
+                if final or nudges >= 1:
+                    return "Не удалось подтвердить запрошенное чтение файла.", False
+                messages.append({"role": "user", "content": "SYSTEM: Call read_code once as requested."})
+                nudges += 1
+                continue
+            if not text and readonly and self.reads.sources and not final:
+                answer_only = True
+                continue
             changed = bool(self.state.get("changed"))
             pending = list(self.state.get("failed_edits", []))
             if self.state.get("unparsed_edit"):
@@ -577,9 +630,25 @@ class CodingRun:
                     return "Не удалось подтвердить ответ модели.", False
                 return text, False
             if blocked:
-                return "Последний вызов не выполнен. Проверьте задачу.\n" + self.state["notes"][-1], False
+                error = next((note for note in reversed(self.state["notes"]) if " — Error:" in note), "")
+                return "Не удалось выполнить вызов. Проверьте задачу.\n" + error, False
             return text, True
         return "Достигнут лимит шагов. Проверьте /diff и /tasks.", False
+
+    def _check_repeat(self, key):
+        """Check repeat limits before executing an action or acknowledging a prior edit."""
+        name, _ = key
+        if name == "read_code":
+            # ReadProgress checks visible lines and file versions instead of counts.
+            return False
+        attempts = self.calls[key]
+        if attempts > 4 + self.test_count:
+            raise Declined("Остановлен повторяющийся вызов.")
+        if key in self.applied:
+            return True
+        if attempts > 2 and name != "run_tests":
+            raise ValueError("Повтор без прогресса. Смените подход.")
+        return False
 
     def report(self, text, success):
         lines = []

@@ -449,3 +449,230 @@ def test_locked_checkpoint_store_blocks_file_edits(project, monkeypatch):
     assert project.exit_code and "database is locked" in reply
     assert project.workspace.read("app.py") == "x=1\n"
     assert memory.tasks(project.session)
+
+
+@pytest.mark.parametrize("limit, expected", [(16384, 16384), (262144, 131072), (None, 131072)])
+def test_project_uses_active_llama_context(project, monkeypatch, limit, expected):
+    from contextlib import nullcontext
+    from dave import models
+
+    profile = Profile("llama", "occ-ai/OCC-4B-GGUF:Q5_K_M", ctx=131072)
+    monkeypatch.setattr(models, "resolve", lambda key: profile)
+    model = SimpleNamespace(id=profile.model, meta={"n_ctx": limit, "n_ctx_train": 262144})
+    client = SimpleNamespace(models=SimpleNamespace(list=lambda: [SimpleNamespace(id="other"), model]))
+    monkeypatch.setattr(llm, "OpenAI", lambda **kwargs: nullcontext(client))
+    calls = backend(monkeypatch, "Описание проекта")
+    project.command("/plan о чем проект")
+    assert calls[0][2]["num_ctx"] == expected
+    assert calls[0][3].ctx == expected
+
+
+def test_independent_review_and_followup(project, monkeypatch):
+    memory.add(project.session, "user", "Старое задание 380–510")
+    memory.add(project.session, "assistant", "Старый результат")
+    calls = backend(monkeypatch, "Первый ответ", "Подробности", "Новый ответ")
+    project.command("/review Объясни app.py")
+    assert "Старое задание" not in str(calls[0][0])
+    project.ask("Объясни подробнее предыдущий ответ")
+    assert "Первый ответ" in str(calls[1][0])
+    project.ask("Объясни код. Не используй предыдущие ответы как источник информации.")
+    assert "Первый ответ" not in str(calls[2][0])
+
+
+def read_range(**kwargs):
+    return "read_code", dict(path="app.py", **kwargs)
+
+
+def test_explicit_single_read_and_empty_response(project, monkeypatch):
+    calls = backend(monkeypatch, read_range(), "Итог")
+    assert project.command("/review Вызови read_code ровно один раз") == "Итог"
+    assert not calls[1][1]
+    calls = backend(monkeypatch, read_range(), "", "Ответ")
+    assert project.ask("Разбери app.py") == "Ответ"
+    assert not calls[2][1]
+
+
+def test_visible_reads_and_tool_replies(project, monkeypatch):
+    (project.workspace.root / "app.py").write_text("a\nb\nc\n")
+    done = []
+    project.notify = done.append
+    calls = backend(monkeypatch, read_range(), read_range(start=1, end=160),
+                    read_range(start=2, end=2), "Ответ")
+    assert project.command("/review Объясни код") == "Ответ"
+    assert done == ["read_code app.py"]
+    assert not calls[-1][1]
+    assert [m["tool_call_id"] for m in calls[-1][0] if m["role"] == "tool"] == [
+        "call_1", "call_2", "call_3"
+    ]
+
+
+def test_read_again_after_error_or_change(project, monkeypatch):
+    path = project.workspace.root / "app.py"
+    run = CodingRun(project, "review", Profile("ollama", "fake"))
+    path.unlink()
+    calls = backend(monkeypatch, read_range(), read_range(), read_range(), "Ответ")
+    original = llm.chat
+
+    def update(*args, **kwargs):
+        if len(calls) in (1, 2):
+            path.write_text(f"x={len(calls)}")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(llm, "chat", update)
+    assert run.run("Объясни код") == "Ответ"
+    assert calls[1][0][-1]["content"].startswith("Error:")
+    assert calls[2][0][-1]["content"] == "1: x=1"
+    assert calls[3][0][-1]["content"] == "1: x=2"
+
+
+def test_read_cut_middle_and_new_lines(project, monkeypatch):
+    (project.workspace.root / "app.py").write_text(("x" * 90 + "\n") * 170)
+    calls = backend(monkeypatch, read_range(), read_range(start=80, end=81),
+                    read_range(start=160, end=161), "Ответ")
+    assert project.command("/review Разбери код") == "Ответ"
+    assert "80: " not in calls[1][0][-1]["content"]
+    assert "80: " in calls[2][0][-1]["content"]
+    assert "161: " in calls[3][0][-1]["content"]
+
+
+def test_sliding_windows_stop(project, monkeypatch):
+    (project.workspace.root / "app.py").write_text("x\n" * 80)
+    calls = backend(monkeypatch, *(read_range(start=i, end=i+49) for i in range(1, 4)), "Ответ")
+    assert project.command("/review Разбери код") == "Ответ"
+    assert not calls[-1][1]
+
+
+def test_xml_retry_and_example(project, monkeypatch):
+    xml = "<tool_call>\n<function=read_code>\n</function>\n</tool_call>"
+    calls = backend(monkeypatch, xml, xml)
+    assert "разметку" in project.command("/review Разбери код")
+    assert project.exit_code == 1 and not calls[1][1]
+    example = "Пример разметки " + xml
+    backend(monkeypatch, xml, example)
+    assert project.ask("Объясни XML") == example
+    assert project.exit_code == 0
+
+
+def test_single_read_needs_evidence_and_recovers_from_markup(project, monkeypatch):
+    calls = backend(monkeypatch, "Без чтения", read_range(), "<tool_call>bad</tool_call>", "Ответ")
+    assert project.command("/review Вызови read_code ровно один раз") == "Ответ"
+    assert [t["function"]["name"] for t in calls[0][1]] == ["read_code"]
+    assert not calls[-1][1] and not calls[-2][1]
+
+
+def test_read_progress_forgets_compacted_lines(project):
+    run = CodingRun(project, "review", Profile("ollama", "fake"))
+    args = {"path": "app.py"}
+    run.reads.record("one", "app.py", run.digest("app.py"), "1: x=1")
+    assert run.reads.duplicate(project.workspace, args)
+    run.reads.observe([dict(role="tool", name="read_code", tool_call_id="one",
+                            content="1: x\n[...truncated]")])
+    assert not run.reads.duplicate(project.workspace, args)
+
+
+def test_single_read_batch_preserves_call_ids(project, monkeypatch):
+    messages_sent = []
+    performed = []
+    project.notify = performed.append
+
+    def chat(messages, tools, options, profile):
+        messages_sent.append(messages)
+        raw = SimpleNamespace(content="Ответ", tool_calls=[])
+        if tools:
+            for index, action in enumerate([read_range(), read_range(start=1)]):
+                name, args = action
+                fn = SimpleNamespace(name=name, arguments=json.dumps(args))
+                raw.tool_calls.append(SimpleNamespace(id=str(index), function=fn))
+        return llm._response(raw, len(messages), "fake")
+
+    monkeypatch.setattr(llm, "chat", chat)
+    assert project.command("/review Вызови read_code один раз") == "Ответ"
+    assert performed == ["read_code app.py"]
+    assert [m["tool_call_id"] for m in messages_sent[-1] if m["role"] == "tool"] == ["0", "1"]
+
+
+def test_single_read_requires_correct_file_and_range(project, monkeypatch):
+    (project.workspace.root / "app.py").write_text("x=1\n# unrelated tail\n")
+    performed = []
+    project.notify = performed.append
+    calls = backend(monkeypatch, read_range(start=1, end=20), read_range(start=1, end=1), "Ответ")
+    assert project.command("/review Вызови read_code ровно один раз для app.py со строк 1 по 1") == "Ответ"
+    assert performed == ["read_code app.py"]
+    assert "unrelated tail" not in str(calls)
+    assert calls[-1][2]["temperature"] == 0.0
+    assert "Запрошен app.py" in calls[1][0][-1]["content"]
+    assert calls[2][0][-2]["content"] == "1: x=1"
+
+
+def test_failed_single_read_does_not_repeat(project, monkeypatch):
+    calls = backend(monkeypatch, ("read_code", {"path": "missing.py", "end": 5}))
+    reply = project.command("/review Вызови read_code ровно один раз для missing.py со строк 1 по 5")
+    assert "Файл не найден" in reply and project.exit_code == 1
+    assert len(calls) == 1
+
+
+def test_alternating_search_and_read_repeated_evidence(project, monkeypatch):
+    calls = backend(monkeypatch, read_range(), ("search_code", {"query": "absent1"}),
+                    read_range(), ("search_code", {"query": "absent2"}), "Итог")
+    assert project.command("/review Проверь код") == "Итог"
+    assert not calls[-1][1]
+
+
+def test_skipped_duplicate_does_not_hide_error(project, monkeypatch):
+    backend(monkeypatch, read_range(), ("read_code", {"path": "missing.py"}), read_range(), "Итог")
+    assert "missing.py" in project.command("/review Проверь код")
+    assert project.exit_code == 1
+
+
+def test_fenced_tool_call_is_not_a_success(project, monkeypatch):
+    markup = "```xml\n<tool_call>bad</tool_call>\n```"
+    backend(monkeypatch, markup, markup)
+    assert "разметку" in project.command("/review Проверь код")
+    assert project.exit_code == 1
+
+
+def test_batch_failure_only_skips_remainder_and_later_success_clears_block(project, monkeypatch):
+    recorded = []
+    sent = []
+    project.notify = recorded.append
+    batches = iter([
+        [("read_code", {"path": "missing.py"}), read_range()],
+        [read_range()],
+        [],
+    ])
+
+    def chat(messages, tools, options, profile):
+        sent.append(messages)
+        raw = SimpleNamespace(content="Ответ", tool_calls=[])
+        for index, (name, args) in enumerate(next(batches)):
+            fn = SimpleNamespace(name=name, arguments=json.dumps(args))
+            raw.tool_calls.append(SimpleNamespace(id=f"{len(sent)}-{index}", function=fn))
+        return llm._response(raw, len(messages), "fake")
+
+    monkeypatch.setattr(llm, "chat", chat)
+    assert project.command("/review Объясни код") == "Ответ"
+    assert recorded == ["read_code missing.py", "read_code app.py"]
+    assert "Предыдущий вызов" in sent[1][-1]["content"]
+    assert sent[2][-1]["content"] == "1: x=1"
+
+
+def test_repeat_limits_distinguish_reads_tests_and_applied_edits(project):
+    from dave.coding.project import Declined
+
+    run = CodingRun(project, "build", Profile("ollama", "fake"))
+    read = ("read_code", "{}")
+    tests = ("run_tests", "{}")
+    edit_key = ("edit_code", "{}")
+    run.calls[read] = 10
+    assert not run._check_repeat(read)
+    run.calls[edit_key] = 3
+    with pytest.raises(ValueError, match="Повтор без прогресса"):
+        run._check_repeat(edit_key)
+    run.applied.add(edit_key)
+    assert run._check_repeat(edit_key)
+    run.test_count = 1
+    run.calls[tests] = 5
+    assert not run._check_repeat(tests)
+    run.calls[tests] += 1
+    with pytest.raises(Declined):
+        run._check_repeat(tests)

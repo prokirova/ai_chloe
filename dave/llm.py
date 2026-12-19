@@ -2,6 +2,7 @@
 
 import json
 import time
+from dataclasses import replace
 from threading import Lock
 from types import SimpleNamespace
 
@@ -421,7 +422,7 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
 
 
 def validate_profile(profile):
-    """A single-model server may silently ignore an incorrect model name."""
+    """Validate the model and cap its context at the server's active window."""
     if profile.gguf:
         from .local_server import executable, gguf_path
         gguf_path(profile.gguf)
@@ -430,11 +431,16 @@ def validate_profile(profile):
         spec = PROVIDERS["llama"]
         try:
             with OpenAI(base_url=spec["base_url"], api_key=spec["api_key"], timeout=5, max_retries=0) as client:
-                names = [item.id for item in client.models.list()]
+                available = {item.id: item for item in client.models.list()}
         except Exception as exc:
             raise ValueError("Не удалось получить список моделей llama.cpp. Проверьте DAVE_LLAMA_URL.") from exc
-        if profile.model not in names:
-            raise ValueError(f"Запрошена {profile.model}, сервер предлагает {names}")
+        if profile.model not in available:
+            raise ValueError(f"Запрошена {profile.model}, сервер предлагает {list(available)}")
+        meta = getattr(available[profile.model], "meta", None)
+        limit = meta.get("n_ctx") if isinstance(meta, dict) else None
+        if type(limit) is int and 0 < limit < profile.ctx:
+            return replace(profile, ctx=limit)
+    return profile
 
 
 def chat(messages, tools, options, profile=None):
