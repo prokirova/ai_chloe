@@ -19,3 +19,11 @@ tree-sitter-typescript>=0.23,<0.24
 python-lsp-server>=1.12,<2
 pyobjc-framework-Quartz; sys_platform == "darwin"
 pyobjc-framework-Cocoa; sys_platform == "darwin"
+
+# Local Agent Platform and opt-in MCP tools
+fastapi>=0.119,<1
+uvicorn>=0.34,<1
+httpx>=0.28,<1
+pydantic>=2.11,<3
+mcp>=1.25,<2
+jsonschema>=4.23,<5

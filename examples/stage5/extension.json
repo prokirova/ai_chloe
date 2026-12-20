@@ -1,0 +1,11 @@
+{
+  "plugins": ["examples.stage5.words"],
+  "mcp": {
+    "local": {
+      "command": "$PYTHON",
+      "args": ["demo_mcp.py"],
+      "tools": ["add"],
+      "timeout": 15
+    }
+  }
+}

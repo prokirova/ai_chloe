@@ -1,16 +1,28 @@
-# Chloe AI 0.5.0 · Coding Agent · Alpha
+# Chloe AI 0.6.0 · Agent Platform · Alpha
 
 Локальный ассистент и агент для работы с репозиториями на Windows и macOS. Имя пакета Python — `dave`.
 
+- [Локальный сервер, сессии, фоновые задания и MCP](STAGE5.md)
 - [Работа с проектами, тестами и откатом](STAGE4.md)
 - [Установка, смена моделей и восстановление задач](STAGE3.md)
 - [Проверка режима программирования на реальных моделях](benchmarks/stage4/README.md)
 - [Сравнение OCC-4B, Ornith и NeoHorse на Stage 3](benchmarks/README.md)
 - [Как воспроизвести сравнение моделей](STAGE3.md#benchmark)
 
+## Agent Platform
+
+В активированном окружении обновите зависимости и запустите сервер из корня нужного проекта.
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m dave serve --project .
+```
+
+Во втором терминале с тем же окружением и каталогом выполните `python -m dave connect --project .`. Команда `/tree` покажет файлы даже без модели. Для обычного чата используйте `python -m dave connect`. Выбор модели и разрешённых каталогов описан в [Stage 5](STAGE5.md).
+
 ## Coding Agent
 
-После обновления с 0.4.x активируйте окружение Chloe и обновите зависимости.
+Для автономной работы без сервера используйте прежний запуск.
 
 ```sh
 python -m pip install -r requirements-dev.txt

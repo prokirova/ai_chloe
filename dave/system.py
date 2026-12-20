@@ -90,6 +90,14 @@ class SystemTools:
         return guess_window(text)
 
     def shell(self, command, folder):
+        from . import execution
+        if execution.active():
+            from .coding.processes import run_tests
+            shell = [os.getenv("COMSPEC", "cmd.exe"), "/d", "/c"] if os.name == "nt" else ["/bin/sh", "-c"]
+            result = run_tests(folder, [*shell, command], timeout=90)
+            if result.code is None:
+                return "Unverified: command timed out after 90s."
+            return f"exit={result.code}\n{result.output}"[:4000]
         try:
             result = subprocess.run(
                 command,

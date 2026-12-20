@@ -6,11 +6,12 @@ import json
 import os
 import re
 import tempfile
+import threading
 from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from . import memory
+from . import execution, memory
 from .system import SystemTools, desktop_path as desktop_path
 from .config import local_now, BLOCKED, HOME, MAX_TOOL_CHARS, WEB_BLOCKED_DOMAINS, WORKDIR
 
@@ -283,33 +284,55 @@ def _safe_path(p: str) -> Path:
     return path
 
 
+# Do not serialize the approval dialog or workbook generation. Only the
+# destination check and publication must be indivisible between server threads.
+_publish_lock = threading.Lock()
+
+
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _file_version(path):
+    try:
+        return _version(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def _check_destination(path, original):
+    execution.check()
+    if _safe_path(path) != path or (original and _file_version(path) != original):
+        raise ValueError(f"Файл изменился во время операции. Проверьте его перед повтором — {path}")
+
+
 @contextmanager
-def _staged_file(path, overwrite):
-    """Publish only a verified file. A concurrent creator must not be overwritten."""
+def _staged_file(path, original):
+    """Replace only the version seen before loading the file or asking for consent."""
+    _check_destination(path, original)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as temp:
         staged = Path(temp.name)
     try:
         yield staged
-        if _safe_path(path) != path:
-            raise PermissionError("Destination changed while writing.")
-        if overwrite:
-            if path.exists():
+        with _publish_lock:
+            _check_destination(path, original)
+            if original:
                 staged.chmod(path.stat().st_mode & 0o777)
-            staged.replace(path)
-        elif os.name == "nt":
-            staged.rename(path)  # Windows rename fails if the destination already exists.
-        else:
-            os.link(staged, path)
+                staged.replace(path)
+            elif os.name == "nt":
+                staged.rename(path)  # Windows rename fails if the destination already exists.
+            else:
+                os.link(staged, path)
     finally:
         staged.unlink(missing_ok=True)
 
 
-def _save_workbook(workbook, path, sheet, bounds, overwrite=True):
+def _save_workbook(workbook, path, sheet, bounds, original):
     """Verify the edited range in a staged workbook before replacing the file."""
     from openpyxl import load_workbook
     from math import isclose
 
-    with _staged_file(path, overwrite) as staged:
+    with _staged_file(path, original) as staged:
         workbook.save(staged)
         check = load_workbook(staged, read_only=True)
         try:
@@ -526,6 +549,9 @@ class Tools:
         self.selected_group = None
         self.groups = set()
         self.pending_steps = []
+        self.parameters = PARAMETERS
+        self.actions = ACTIONS
+        self.tool_groups = TOOL_GROUPS
         self.confirm = lambda q: False
         self.require_confirmation = False
         self.sending = False
@@ -675,7 +701,8 @@ class Tools:
             f"First rows: {preview_rows}"
         )
 
-        exists = p.exists()
+        original = _file_version(p)
+        exists = original is not None
         action = "OVERWRITE existing table" if exists else "CREATE new table"
         question = (
             f"{action}:\n{p}\n"
@@ -689,7 +716,7 @@ class Tools:
         p.parent.mkdir(parents=True, exist_ok=True)
 
         if p.suffix.lower() == ".csv":
-            with _staged_file(p, exists) as staged:
+            with _staged_file(p, original) as staged:
                 with staged.open("w", encoding="utf-8-sig", newline="") as f:
                     writer = csv.writer(f)
                     writer.writerow(columns)
@@ -727,7 +754,7 @@ class Tools:
                 for cell in row:
                     cell.alignment = alignment
             _save_workbook(workbook, p, worksheet, dict(min_row=1, max_row=len(rows) + 1,
-                                                        min_col=1, max_col=len(columns)), overwrite=exists)
+                                                        min_col=1, max_col=len(columns)), original)
             workbook.close()
 
         return (
@@ -761,6 +788,7 @@ class Tools:
 
         wb = None
         try:
+            original = _file_version(p)
             wb = load_workbook(p)
             if sheet:
                 if sheet not in wb.sheetnames:
@@ -789,7 +817,7 @@ class Tools:
 
             sheet_name = ws.title
             edited = ws[cell]
-            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column))
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original)
 
             return (
                 f"Cell updated successfully.\n"
@@ -829,6 +857,7 @@ class Tools:
             return f"Error: invalid cell address: {cell}"
 
         try:
+            original = _file_version(p)
             wb = load_workbook(p)
             ws = wb[sheet] if sheet else wb.active
 
@@ -851,7 +880,7 @@ class Tools:
             wb.calculation.calcMode = "auto"
 
             edited = ws[cell]
-            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column))
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original)
             wb.close()
 
             return (
@@ -906,6 +935,7 @@ class Tools:
             return "Error: source_cell must be inside target_range."
 
         try:
+            original = _file_version(p)
             wb = load_workbook(p)
             ws = wb[sheet] if sheet else wb.active
 
@@ -944,7 +974,7 @@ class Tools:
             wb.calculation.forceFullCalc = True
             wb.calculation.calcMode = "auto"
 
-            _save_workbook(wb, p, ws, dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col))
+            _save_workbook(wb, p, ws, dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col), original)
             wb.close()
 
             return (
@@ -1068,7 +1098,8 @@ class Tools:
         if p.exists() and p.is_dir():
             return f"Error: {p} is a directory."
 
-        exists = p.exists()
+        original = _file_version(p)
+        exists = original is not None
         action = "OVERWRITE existing file" if exists else "CREATE new file"
 
         preview = content[:300] + ("..." if len(content) > 300 else "")
@@ -1082,7 +1113,7 @@ class Tools:
 
         p.parent.mkdir(parents=True, exist_ok=True)
         data = content.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
-        with _staged_file(p, exists) as staged:
+        with _staged_file(p, original) as staged:
             staged.write_bytes(data)
             if staged.read_bytes() != data:
                 raise ValueError("Saved file content differs from the requested text.")
@@ -1117,6 +1148,7 @@ class Tools:
 
         preview = content[:300] + ("..." if len(content) > 300 else "")
 
+        original = _version(p.stat())
         question = (
             f"APPEND to existing file:\n{p}\n"
             f"({len(content)} chars)\n---\n{preview}"
@@ -1128,12 +1160,17 @@ class Tools:
         data = content.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
         try:
             flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(p, flags), "r+b") as file:
-                start = file.seek(0, os.SEEK_END)
-                file.write(data)
-                file.seek(start)
-                if file.read(len(data)) != data:
-                    return "Unverified: appended content differs from the requested text."
+            with _publish_lock:
+                _check_destination(p, original)
+                flags |= getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(p, flags), "r+b") as file:
+                    if _version(os.fstat(file.fileno())) != original:
+                        raise ValueError("Файл изменился перед добавлением текста.")
+                    start = file.seek(0, os.SEEK_END)
+                    file.write(data)
+                    file.seek(start)
+                    if file.read(len(data)) != data:
+                        return "Unverified: appended content differs from the requested text."
         except OSError as exc:
             return f"Unverified: check the file before retrying the append. {exc}"
 
@@ -1230,9 +1267,13 @@ class Tools:
         return self.browser.fill(target, value)
 
     # ---- apps ----
+    def _confirm_desktop(self):
+        # Server approvals apply to every action, including preparation for sending.
+        return execution.active() or (self.require_confirmation and not self.sending)
+
     def open_app(self, name=None, **kw):
         name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
-        if name and self.require_confirmation and not self.sending and not self.confirm(f"Open '{name}'?"):
+        if name and self._confirm_desktop() and not self.confirm(f"Open '{name}'?"):
             return "User declined. App was not opened."
         result = self.system.open_app(name)
         if result.startswith("Opened app:"):
@@ -1254,7 +1295,7 @@ class Tools:
         name = name or kw.get("window") or kw.get("app") or kw.get("title")
         if not name:
             return "Error: switch_window needs 'name'."
-        if self.require_confirmation and not self.sending and not self.confirm(f"Switch to '{name}'?"):
+        if self._confirm_desktop() and not self.confirm(f"Switch to '{name}'?"):
             return "User declined. Window was not switched."
         return self.desktop.switch_window(name)
 
@@ -1268,37 +1309,42 @@ class Tools:
         target = target if target is not None else kw.get("item") or kw.get("text") or kw.get("number")
         return self.desktop.click(
             target, button, double, confirm=self.confirm,
-            require_confirmation=self.require_confirmation and not self.sending,
+            require_confirmation=self._confirm_desktop(),
         )
 
     def type_text(self, text=None, enter="false", window="", **kw):
         text = text if text is not None else kw.get("content") or kw.get("value")
         enter = kw.get("press_enter", enter)
-        submits = self.sending and str(enter).lower() in ("true", "1", "yes", "да")
-        if submits or (self.require_confirmation and not self.sending):
-            action = "Type text and press Enter" if submits else "Type text"
-            if not self.confirm(f"{action} in '{window or 'active window'}'?"):
+        presses_enter = str(enter).lower() in ("true", "1", "yes", "да")
+        if (self.sending and presses_enter) or self._confirm_desktop():
+            action = "Type text and press Enter" if presses_enter else "Type text"
+            question = f"{action} in '{window or 'active window'}'?"
+            if execution.active():
+                question += f"\n{text}"
+            if not self.confirm(question):
                 return "User declined. No text was entered."
         return self.desktop.type_text(text, enter, window)
 
     def press_keys(self, keys=None, window="", **kw):
         keys = keys or kw.get("key") or kw.get("hotkey") or kw.get("combo")
         submits = self.sending and re.search(r"\b(?:enter|return|ввод)\b", str(keys), re.I)
-        if submits or (self.require_confirmation and not self.sending):
+        if submits or self._confirm_desktop():
             if not self.confirm(f"Press '{keys}' in '{window or 'active window'}'?"):
                 return "User declined. No keys were sent."
         return self.desktop.press_keys(keys, window)
 
     def scroll(self, direction="down", amount="5", window="", **kw):
+        if execution.active() and not self.confirm(f"Scroll {direction} {amount} in '{window or 'active window'}'?"):
+            return "User declined."
         return self.desktop.scroll(direction, amount, window)
 
     # ---- memory ----
     def select_tools(self, group):
-        if not isinstance(group, str) or group not in TOOL_GROUPS:
-            return "Error: choose a group from " + ", ".join(TOOL_GROUPS)
+        if not isinstance(group, str) or group not in self.tool_groups:
+            return "Error: choose a group from " + ", ".join(self.tool_groups)
         self.groups.add(group)
         self.selected_group = group
-        return "Available tools: " + ", ".join(sorted(TOOL_GROUPS[group]))
+        return "Available tools: " + ", ".join(sorted(self.tool_groups[group]))
 
     def plan_task(self, steps):
         """Record an ordered plan; the runner advances it using actual tool results."""
@@ -1307,13 +1353,13 @@ class Tools:
         plan = []
         for step in steps:
             if (not isinstance(step, dict) or not isinstance(step.get("tool"), str)
-                    or step["tool"] not in ACTIONS or not isinstance(step.get("args", {}), dict)
+                    or step["tool"] not in self.actions or not isinstance(step.get("args", {}), dict)
                     or not isinstance(step.get("expect", ""), str)):
                 return "Error: each step needs a known tool, optional args object and optional expected text."
             if "args" in step:
                 name = step["tool"]
                 args = normalize_arguments(name, step["args"])
-                fields = PARAMETERS[name]["properties"]
+                fields = self.parameters[name].get("properties", {})
                 if args.keys() - fields.keys():
                     return f"Error: invalid arguments in plan for {name}. Use only {', '.join(fields)} or omit args."
                 step = {**step, "args": args}

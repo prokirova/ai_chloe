@@ -16,6 +16,7 @@ from pathlib import Path
 
 import psutil
 
+from .. import execution
 from .workspace import shorten
 
 
@@ -335,12 +336,18 @@ def detect_tests(workspace):
 
 
 def run_tests(root, command, timeout=120):
+    execution.check()
     proc = Process(root, command, False)
     try:
-        try:
-            code = proc.process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            code = None
+        deadline = time.monotonic() + timeout
+        code = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            execution.check()
+            try:
+                code = proc.process.wait(timeout=min(0.2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         proc.close()
     return TestResult(proc.argv, code, proc.tail(64000), time.monotonic() - proc.started)

@@ -4,6 +4,8 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import psutil
 
@@ -11,10 +13,14 @@ from .config import HOME
 
 _db = sqlite3.connect(HOME / "memory.db", check_same_thread=False)
 _lock = threading.Lock()
+_scope = ContextVar("fact_scope", default=None)
 _db.create_function("fold", 1, lambda text: (text or "").casefold(), deterministic=True)
 _db.executescript("""
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, session TEXT, role TEXT, content TEXT);
 CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, fact TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS session_facts(
+ id INTEGER PRIMARY KEY, session TEXT NOT NULL, fact TEXT NOT NULL, UNIQUE(session,fact)
+);
 CREATE TABLE IF NOT EXISTS tasks(
  id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
  session TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER, started REAL
@@ -51,23 +57,46 @@ def reset(session):
         _db.commit()
 
 
+@contextmanager
+def isolated(session):
+    """Server conversations never read or mutate the standalone user's global facts."""
+    token = _scope.set(session)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
+def remove_session(session):
+    with _lock, _db:
+        for table in ("tasks", "messages", "models", "session_facts"):
+            _db.execute(f"DELETE FROM {table} WHERE session=?", (session,))
+
+
 def remember(fact):
-    with _lock:
-        _db.execute("INSERT OR IGNORE INTO facts(fact) VALUES(?)", (clean(fact).strip(),))
-        _db.commit()
+    value = clean(fact).strip()
+    with _lock, _db:
+        if _scope.get() is None:
+            _db.execute("INSERT OR IGNORE INTO facts(fact) VALUES(?)", (value,))
+        else:
+            _db.execute("INSERT OR IGNORE INTO session_facts(session,fact) VALUES(?,?)", (_scope.get(), value))
 
 
 def forget(fact_id):
-    with _lock:
-        _db.execute("DELETE FROM facts WHERE id=?", (fact_id,))
-        _db.commit()
+    with _lock, _db:
+        if _scope.get() is None:
+            return bool(_db.execute("DELETE FROM facts WHERE id=?", (fact_id,)).rowcount)
+        return bool(_db.execute("DELETE FROM session_facts WHERE session=? AND id=?", (_scope.get(), fact_id)).rowcount)
 
 
 def facts(limit=None):
+    query, params = "SELECT id, fact FROM facts", ()
+    if _scope.get() is not None:
+        query, params = "SELECT id, fact FROM session_facts WHERE session=?", (_scope.get(),)
     with _lock:
         if limit is not None:
-            return _db.execute("SELECT id, fact FROM facts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return _db.execute("SELECT id, fact FROM facts ORDER BY id").fetchall()
+            return _db.execute(query + " ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+        return _db.execute(query + " ORDER BY id", params).fetchall()
 
 
 def search(query, session=None, limit=6, before=None):
@@ -79,6 +108,9 @@ def search(query, session=None, limit=6, before=None):
     score = " + ".join(["(instr(fold(body), ?) > 0)"] * len(words))
     sources = "SELECT id, 'fact' AS kind, fact AS body FROM facts"
     params = list(words)
+    if _scope.get() is not None:
+        sources = "SELECT id, 'fact' AS kind, fact AS body FROM session_facts WHERE session=?"
+        params.append(_scope.get())
     if session is not None:
         sources += " UNION ALL SELECT id, role, content FROM messages WHERE session=?"
         params.append(session)
@@ -174,3 +206,13 @@ def finish(number, session, reply=None, *, keep=False):
         if updated.rowcount and reply is not None:
             _db.execute("INSERT INTO messages(session,role,content) VALUES(?,'assistant',?)",
                         (session, clean(reply)))
+
+
+def history(session, limit=50, before=None):
+    """A stable backwards cursor for UI history pages, returned in reading order."""
+    with _lock:
+        rows = _db.execute(
+            "SELECT id,role,content FROM messages WHERE session=? AND (? IS NULL OR id < ?) "
+            "ORDER BY id DESC LIMIT ?", (session, before, before, limit),
+        ).fetchall()
+    return [dict(id=n, role=role, content=content) for n, role, content in reversed(rows)]

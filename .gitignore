@@ -14,6 +14,8 @@ __pycache__/
 # Windows
 Thumbs.db
 
+platform.token
+platform.sqlite3*
 ROADMAP.md
 .stage3/
 .stage4/

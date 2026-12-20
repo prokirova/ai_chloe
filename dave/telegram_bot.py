@@ -1,4 +1,5 @@
 """Telegram front-end: text + voice messages, with yes/no confirmations in chat."""
+import argparse
 import asyncio
 import queue
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from telegram.ext import Application, MessageHandler, filters
 
+from . import core
 from .agent import Agent
 from .answers import is_yes
 from .attachments import safe_attachment_path  # noqa: F401  (re-exported)
@@ -17,10 +19,13 @@ agent = Agent()
 pool = ThreadPoolExecutor(1)  # one worker thread: the browser must stay on a single thread
 pending: dict[int, queue.Queue] = {}
 projects = {}
+remote = None
 _whisper = None
 
 
 def dispatch(text, chat, kind, confirm):
+    if remote is not None:
+        return remote.dispatch(text, chat, kind, confirm)
     session = f"tg{chat}"
     if kind == "text" and text.strip().split(maxsplit=1)[:1] == ["/project"]:
         if chat != TELEGRAM_ALLOWED_ID or not TELEGRAM_PROJECT:
@@ -39,10 +44,8 @@ def dispatch(text, chat, kind, confirm):
         if text.strip() == "/close":
             projects.pop(chat).close()
             return "Проект закрыт."
-        project = projects[chat]
-        project.confirm = confirm
-        return project.command(text)
-    return (agent.command if kind == "text" else agent.run)(text, session, confirm)
+        return core.project_reply(projects[chat], text, confirm)
+    return core.respond(agent, text, session, confirm, literal=kind != "text")
 
 
 def transcribe(path: str) -> str:
@@ -64,23 +67,29 @@ TEXT_EXT = {".txt", ".md", ".py", ".json", ".csv", ".yaml", ".yml", ".toml", ".j
             ".xml", ".log", ".sh", ".sql", ".ini", ".cfg", ".tex", ".rst"}
 
 async def _handle(update, ctx):
-    if update.effective_user.id != TELEGRAM_ALLOWED_ID:
+    if not update.effective_user or update.effective_user.id != TELEGRAM_ALLOWED_ID or not update.message:
         return
     chat = update.effective_chat.id
+    if remote is not None and chat != TELEGRAM_ALLOWED_ID:
+        return
     loop = asyncio.get_running_loop()
     msg = update.message
     kind = "voice" if msg.voice else "audio" if msg.audio else "document" if msg.document else "text" if msg.text else "other"
-    if chat in projects and kind != "text":
+    if (chat in projects or (remote and remote.in_project)) and kind != "text":
         await msg.reply_text("В режиме проекта доступны текстовые команды.")
+        return
+    if chat in pending and kind != "text":
+        await msg.reply_text("Ответьте на запрос подтверждения текстом.")
         return
     print(f"[dave] message from {chat}: {kind}", flush=True)
 
     voice = msg.voice or msg.audio
     if voice:
         f = await voice.get_file()
-        path = tempfile.mktemp(suffix=".ogg")
-        await f.download_to_drive(path)
-        text = await loop.run_in_executor(None, transcribe, path)
+        with tempfile.TemporaryDirectory(prefix="chloe-voice-") as directory:
+            path = str(Path(directory) / "audio.ogg")
+            await f.download_to_drive(path)
+            text = await loop.run_in_executor(None, transcribe, path)
         await msg.reply_text(f"🎤 {text}")
     elif msg.document:
         doc = msg.document
@@ -119,8 +128,23 @@ async def _handle(update, ctx):
         await msg.reply_text("I can read text, voice messages and files.")
         return
 
-    if chat in pending:  # this message answers a confirmation question
-        pending[chat].put(text)
+    # A question may have arrived while we downloaded or transcribed a file.
+    # Only a text message can answer it, and only for the current prompt.
+    question = pending.get(chat)
+    if (remote and remote.sessions and kind == "text"
+            and text.split(maxsplit=1)[:1] in (["/jobs"], ["/pause"], ["/cancel"])):
+        # The ordinary worker may be following the very job the user wants to stop.
+        reply = await asyncio.to_thread(dispatch, text, chat, kind, lambda _: False)
+        if question is not None and reply in {"pausing", "cancelling"}:
+            question.put("no")
+        for i in range(0, len(reply), 4000):
+            await msg.reply_text(reply[i:i + 4000])
+        return
+    if question is not None:
+        if kind == "text":
+            question.put(text)
+        else:
+            await msg.reply_text("Ответьте на запрос подтверждения текстом.")
         return
 
     def confirm(question: str) -> bool:
@@ -153,15 +177,27 @@ async def handle(update, ctx):
             pass
 
 
-def main():
+def main(argv=None):
+    global remote
+    parser = argparse.ArgumentParser(prog="python -m dave telegram")
+    parser.add_argument("--server", action="store_true", help="Use the local Chloe server")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args(argv)
     if not TELEGRAM_TOKEN or not TELEGRAM_ALLOWED_ID:
         raise SystemExit("Set TELEGRAM_TOKEN and TELEGRAM_ALLOWED_ID in .env first.")
+    if args.server:
+        from .platform.client import Client
+        from .platform.telegram import TelegramClient
+        remote = TelegramClient(Client(args.port), TELEGRAM_ALLOWED_ID, TELEGRAM_PROJECT)
     app = Application.builder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(MessageHandler(filters.TEXT | filters.VOICE | filters.AUDIO | filters.Document.ALL, handle))
     print("Telegram bot running. Ctrl+C to stop.")
     try:
         app.run_polling()
     finally:
+        if remote:
+            remote.client.close()
+            remote = None
         for project in projects.values():
             project.close()
         projects.clear()

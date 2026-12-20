@@ -1,6 +1,6 @@
 import sys
 
-from . import memory
+from . import core, memory
 from .agent import Agent
 from .answers import is_yes
 
@@ -70,25 +70,8 @@ def _loop():
             if not text:
                 print("(empty, nothing sent)")
                 continue
-        elif text == "/new":
-            memory.reset("cli")
-            print("Chat cleared.")
-            continue
-        if text == "/facts":
-            for i, f in memory.facts():
-                print(f"{i}: {f}")
-            continue
-        if text.startswith("/forget "):
-            try:
-                memory.forget(int(text.split()[1]))
-            except (ValueError, OverflowError):
-                print("Укажите числовой идентификатор из /facts.")
-            continue
         try:
-            if text.split()[0] in {"/model", "/models", "/tasks", "/resume", "/discard", "/hardware", "/permissions"}:
-                reply = agent.command(text, "cli", confirm)
-            else:
-                reply = agent.run(text, "cli", confirm)
+            reply = core.respond(agent, text, "cli", confirm)
         except KeyboardInterrupt:
             print("\nВыполнение прервано. /tasks — список, /resume — продолжить.")
             continue

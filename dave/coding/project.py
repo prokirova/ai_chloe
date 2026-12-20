@@ -7,7 +7,8 @@ import sqlite3
 import subprocess
 from urllib.parse import urlsplit
 
-from .. import config, memory, models
+from .. import config, memory, models, execution
+from ..registry import ToolRegistry
 from . import intelligence
 from .checkpoints import Checkpoints
 from .edits import parse_patch
@@ -23,8 +24,9 @@ HELP = """/mode plan|build|debug|review · /plan /build /debug /review [зада
 /patch файл.diff · /checkpoint [метка] · /checkpoints · /rollback [номер]
 /test [команда] · /testcmd [команда|auto] · /inspect [файл] · /delegate задание
 /start имя программа аргументы · /send имя текст · /output имя · /stop имя · /terminals
-/model [имя] · /models · /tasks · /resume [номер] · /discard номер · /new
-/project · /help · /close"""
+/model [имя] · /models · /new · /project · /help · /close"""
+LOCAL_TASKS = "/tasks · /resume [номер] · /discard номер"
+SERVER_TASKS = "/jobs · /pause ID · /resume ID · /cancel ID · /follow ID · /history · /tools"
 
 
 class Declined(Exception):
@@ -51,6 +53,7 @@ class Project:
         allow_tests=False,
         test_command=None,
         timeout=120,
+        registry=None,
     ):
         self.workspace = Workspace(root)
         self.git = Git(self.workspace)
@@ -63,6 +66,7 @@ class Project:
         self.allow_tests = allow_tests
         self.test_command = arguments(test_command) if test_command else None
         self.timeout = int(timeout)
+        self.registry = registry or ToolRegistry()
         if not 1 <= self.timeout <= 3600:
             raise ValueError("Таймаут тестов должен быть от 1 до 3600 секунд.")
         self.model = model or memory.model(self.session) or memory.model(session) or config.LLM_PROVIDER
@@ -92,8 +96,10 @@ class Project:
             raise PermissionError(f"Режим {self.mode} запрещает операцию. Доступно в {'/'.join(modes)}.")
 
     def approve(self, question):
+        execution.check()
         if not self.confirm(question):
             raise Declined("Операция отклонена.")
+        execution.check()
 
     def profile(self):
         profile = models.resolve(self.model)
@@ -119,7 +125,10 @@ class Project:
             self.approve(f"{preview}\nПрименить эти изменения в {self.workspace.root}?")
         if rules is not None and any(self.workspace.rules(path) != known for path, known in rules.items()):
             raise ValueError("За время подтверждения изменились AGENTS.md. Прочтите правила заново.")
-        return self.store.apply(changes, label, checkpoint, before_write=before_write)
+        execution.check()
+        number = self.store.apply(changes, label, checkpoint, before_write=before_write)
+        execution.emit("checkpoint.saved", number=number)
+        return number
 
     def tests(self, custom=None):
         self.require("build", "debug")
@@ -131,7 +140,10 @@ class Project:
                 f"Запустить тесты с правами пользователя в {self.workspace.root}?\n{shlex.join(argv)}"
             )
         self.notify("Тесты · " + shlex.join(argv))
-        return run_tests(self.workspace.root, argv, self.timeout)
+        with execution.operation("tests") as status:
+            result = run_tests(self.workspace.root, argv, self.timeout)
+            status.update(ok=result.ok, code=result.code, seconds=result.seconds)
+            return result
 
     def terminal(self, action, name="", value=""):
         self.require("build")
@@ -180,7 +192,7 @@ class Project:
         if cmd == "mode":
             return self.set_mode(arg) if arg else self.mode
         if cmd == "help":
-            return HELP
+            return HELP + "\n" + (SERVER_TASKS if execution.active() else LOCAL_TASKS)
         if cmd == "project":
             return f"{ws.root} · {self.mode} · {self.model}"
         if cmd == "models":
@@ -264,6 +276,8 @@ class Project:
                 raise ValueError("Укажите подзадачу для анализа.")
             return CodingRun(self, "plan", self.profile(), child=True).run(arg)
         if cmd == "new":
+            if arg:
+                raise ValueError("Для очистки истории введите /new без аргументов.")
             memory.reset(self.session)
             return "История проекта очищена. Снимки и файлы сохранены."
         if cmd == "tasks":
@@ -276,5 +290,8 @@ class Project:
         if cmd == "resume":
             return self.ask("", number(arg) if arg else 0)
         if cmd == "discard":
-            return "Задача убрана." if memory.discard(self.session, number(arg)) else "Задача недоступна."
+            if not memory.discard(self.session, number(arg)):
+                self.exit_code = 1
+                return "Задача недоступна."
+            return "Задача убрана."
         raise ValueError("Неизвестная команда проекта. Список — /help.")

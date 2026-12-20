@@ -8,7 +8,8 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from .. import context, llm, memory
+from .. import context, llm, memory, execution
+from ..registry import UncertainToolResult
 from . import intelligence
 from .edits import parse_patch, replacement
 from .project import Declined
@@ -117,13 +118,7 @@ class CodingRun:
         self.mode = mode
         self.profile = profile
         self.child = child
-        self.tools = READ.copy()
-        if mode == "build":
-            self.tools += EDIT
-        if mode in ("build", "debug"):
-            self.tools += CHECK
-        if not child:
-            self.tools.append(DELEGATE)
+        self.tools = READ.copy() if child else project.registry.schemas(mode)
         self.allowed = {t["function"]["name"]: t["function"]["parameters"] for t in self.tools}
         self.seen = {}
         self.rules = {}
@@ -151,6 +146,9 @@ class CodingRun:
             self.number, goal, self.state = memory.begin(session, goal, resume)
         self.goal = goal
         try:
+            if not self.child:
+                execution.emit("turn.started", task_id=self.number)
+            execution.check()
             if self.state.setdefault("mode", self.mode) != self.mode:
                 raise ValueError(f"Для продолжения переключитесь в /{self.state['mode']}.")
             self.state.setdefault("notes", [])
@@ -330,9 +328,32 @@ class CodingRun:
         return report
 
     def perform(self, name, args):
+        execution.check()
         schema = self.allowed.get(name)
         if not schema:
             raise PermissionError(f"Недоступный инструмент {name}.")
+        if name in self.project.registry:
+            self.project.require("build")
+            self.project.notify(name)
+
+            def before():
+                self.state["inflight"] = name
+                self.save()
+
+            def approve(question):
+                self.project.approve(question)
+                return True
+
+            key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
+            digest = fingerprint(key.encode())
+            if digest in self.state.get("extensions", []):
+                raise ValueError("Этот вызов расширения уже выполнен.")
+            result = self.project.registry.invoke(name, args, approve, before=before)
+            self.state.setdefault("extensions", []).append(digest)
+            self.state.pop("inflight", None)
+            self.last_test = None
+            self.save()
+            return result
         if (
             not isinstance(args, dict)
             or set(args) - schema["properties"].keys()
@@ -390,6 +411,8 @@ class CodingRun:
             reserve = min(reserve, ctx // 5)
             priority = ["read_code", "edit_code", "run_tests", "search_code", "git_info", "list_files"]
             by_name = {schema["function"]["name"]: schema for schema in tools}
+            priority = [n for n in self.project.registry.names() if n in self.goal] + priority
+            priority = list(dict.fromkeys([*priority, *by_name]))
             selected = []
             for name in priority:
                 if (
@@ -414,7 +437,7 @@ class CodingRun:
         if room < 128:
             raise ValueError("Не помещаются инструкции, контекст и инструменты. Увеличьте ctx профиля.")
         self.reads.observe(fitted)
-        return llm.chat(
+        return execution.predict(llm.chat,
             fitted,
             tools,
             {
@@ -444,6 +467,7 @@ class CodingRun:
         retried_markup = False
         budget = 8 if self.child else 24
         for step in range(budget):
+            execution.check()
             final = answer_only or step == budget - 1
             if final:
                 messages.append(
@@ -455,6 +479,13 @@ class CodingRun:
                         "Give line numbers or thresholds only if requested. Quote guards exactly when relevant.",
                     }
                 )
+                if target:
+                    messages[-1]["content"] += (
+                        " Use only the requested excerpt. When explaining flags or counters, distinguish "
+                        "assignments from conditions that actually read them. If the condition is outside "
+                        "the excerpt, say so. You may report a comment's stated purpose, but never infer "
+                        "which actions are blocked from a variable name or an assignment alone."
+                    )
             try:
                 response, history = self._chat(messages, [] if final else tools)
             except Exception as exc:
@@ -477,9 +508,11 @@ class CodingRun:
                 # Each model response starts a fresh batch. Failure skips only its remaining calls.
                 batch_failed = False  # Reset only at the start of a new batch, never by a successful call.
                 for call in response.tool_calls:
+                    execution.check()
                     fn = call.function
                     key = (fn.name, json.dumps(fn.arguments, sort_keys=True, ensure_ascii=False))
                     self.calls[key] += 1  # Count attempts with the same name and arguments across the task.
+                    performed = False
                     try:
                         if batch_failed:
                             raise ValueError("Предыдущий вызов не выполнен. Перепроверьте состояние.")
@@ -502,7 +535,11 @@ class CodingRun:
                         else:
                             if single_read:
                                 attempted_read = True
-                            result = self.perform(fn.name, fn.arguments)
+                            performed = True
+                            with execution.operation("tool", name=fn.name, child=self.child) as status:
+                                result = self.perform(fn.name, fn.arguments)
+                                if fn.name == "run_tests" and self.last_test:
+                                    status["ok"] = self.last_test.ok
                             if fn.name == "read_code":
                                 path = fn.arguments["path"]
                                 self.reads.record(call.id, path, self.seen[path], shorten(result, 7000))
@@ -511,6 +548,8 @@ class CodingRun:
                             if fn.name in {"edit_code", "apply_patch"}:
                                 self.applied.add(key)
                             blocked = False  # Only a successful operation clears a previous failure.
+                    except UncertainToolResult as exc:
+                        raise Declined(str(exc)) from exc
                     except ERRORS as exc:
                         if not batch_failed and fn.name == "read_code":
                             self.reads.stalls += 1
@@ -523,6 +562,8 @@ class CodingRun:
                         batch_failed = True
                         blocked = True  # Prevent a success report until a later call succeeds.
                     path = fn.arguments.get("path", "") if isinstance(fn.arguments, dict) else ""
+                    if not performed:
+                        execution.emit("tool.skipped", name=fn.name, child=self.child)
                     notes = self.state["notes"]
                     notes.append(shorten(f"{fn.name} {path} — {result}", 700))
                     self.state["notes"] = notes[-10:]
@@ -662,11 +703,14 @@ class CodingRun:
             lines.append("Тесты не запущены.")
         if not success:
             if self.state.get("inflight"):
-                lines.append(f"Автоповтор заблокирован. После проверки — /discard {self.number}")
+                lines.append(
+                    "Автоповтор заблокирован. Проверьте выполненные действия вручную."
+                    if execution.active() else f"Автоповтор заблокирован. После проверки — /discard {self.number}"
+                )
             else:
                 lines.append(
                     "Задание не завершено."
                     if self.child
-                    else f"Задание не завершено. /resume {self.number}"
+                    else f"Задание не завершено. /resume {execution.job_id() or self.number}"
                 )
         return "\n".join([*lines, text])
