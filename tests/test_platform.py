@@ -685,3 +685,76 @@ def test_openapi_matches_bearer_and_sse(api):
         assert any(
             p["name"].lower() == "last-event-id" and p["in"] == "header" for p in endpoint["parameters"]
         )
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_switch_cloud_and_back_inside_session(platform, repo, monkeypatch, project):
+    monkeypatch.setitem(config.PROVIDERS["zai"], "api_key", "fake-key")
+    monkeypatch.setitem(config.PROVIDERS["zai"], "base_url", "https://provider.invalid/v1")
+    sid = platform.create(project=str(repo) if project else None, model="ollama/tiny")["id"]
+    other = platform.create()["id"]
+    calls = []
+
+    def predict(*args, **kwargs):
+        calls.append(kwargs["profile"].model)
+        return response("OK")
+
+    monkeypatch.setattr(agent, "llm_chat", predict)
+    monkeypatch.setattr(llm, "chat", predict)
+
+    def run(text):
+        return wait(platform, platform.submit(sid, text=text))["result"]
+
+    assert "zai/glm-test" in run("/api glm-test")
+    assert "zai/glm-test" in run("/model")
+    assert "fake-key" not in run("/models")
+    assert platform.session(sid)["model"] == "zai/glm-test"
+    assert platform.session(other)["model"] == "ollama"
+    job = platform.submit(sid, text="проверка")
+    prompt = wait(platform, job, "waiting_approval")["approval"]
+    assert "provider.invalid" in prompt["question"] and not calls
+    platform.decide(job["id"], prompt["id"], True)
+    assert wait(platform, job)["result"] == "OK"
+    assert "ollama/tiny" in run("/local")
+    assert run("привет") == "OK"
+    assert calls == ["glm-test", "tiny"]
+    assert "zai/glm-test" in run("/api")
+    events, _ = platform.events(sid=sid)
+    assert sum(e["type"] == "session.updated" for e in events) == 3
+
+
+def test_model_selection_by_id_via_rest(api):
+    req = api.post("/v1/sessions", json={"model": "ollama/my-model"})
+    assert req.status_code == 201 and req.json()["model"] == "ollama/my-model"
+    path = "/v1/sessions/" + req.json()["id"]
+    assert api.patch(path, json={"model": "zai/glm-test"}).json()["model"] == "zai/glm-test"
+    assert api.patch(path, json={"model": "bad-provider/xxx"}).status_code == 422
+    assert api.get(path).json()["model"] == "zai/glm-test"
+
+
+def test_pause_inventory_preserves_local_processing(platform, tmp_path, monkeypatch):
+    from dave import tools
+
+    work = tmp_path / "inventory"
+    work.mkdir()
+    monkeypatch.setattr(tools, "WORKDIR", work)
+    monkeypatch.setitem(config.PROVIDERS["zai"], "base_url", "https://example.invalid/v1")
+    monkeypatch.setitem(config.PROVIDERS["zai"], "api_key", "")
+    monkeypatch.setattr(agent, "llm_chat", lambda **kw: pytest.fail("local operation"))
+    (work / "info.txt").write_text("sample")
+    sid = platform.create(model="zai")["id"]
+    job = platform.submit(sid, text="Составь список всех файлов рабочей папки и сохрани его в files.xlsx")
+    approval = wait(platform, job, "waiting_approval")["approval"]
+    assert "CREATE new table" in approval["question"]
+    platform.stop(job["id"], pause=True)
+    wait(platform, job, "paused")
+    assert not (work / "files.xlsx").exists()
+    platform.resume(job["id"])
+    current = wait(platform, job, "waiting_approval")["approval"]
+    assert current["id"] != approval["id"]
+    assert "CREATE new table" in current["question"]
+    platform.decide(job["id"], current["id"], True)
+    assert "Строк с данными — 1" in wait(platform, job)["result"]
+    assert (work / "files.xlsx").is_file()
+    events, _ = platform.events(jid=job["id"])
+    assert not any(e["type"].startswith("model.") for e in events)

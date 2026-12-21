@@ -13,7 +13,7 @@ from ..registry import UncertainToolResult
 from . import intelligence
 from .edits import parse_patch, replacement
 from .project import Declined
-from .reads import READ_TARGET, SINGLE_READ, TOOL_MARKUP, ReadProgress, needs_history
+from .reads import READ_TARGET, SINGLE_READ, TOOL_MARKUP, ReadProgress, claim_text, needs_history
 from .workspace import fingerprint, shorten
 
 
@@ -74,7 +74,7 @@ DELEGATE = tool(
 )
 MODE = {
     "plan": "Read-only. Investigate the project and dependencies. Propose an actionable plan with paths and checks. Never perform changes. For requested edits, suggest /build. Avoid rereading the same lines.",
-    "review": "Read-only code review. Prioritize actual bugs or regressions in the diff. Give severity, path:line, impact and a fix. Distinguish findings from missing coverage.",
+    "review": "Read-only. For a factual question, verify the relevant component in source code. Distinguish similarly named features and cite exact paths and lines. For a diff review prioritize actual bugs or regressions. Give severity, path:line, impact and a fix.",
     "debug": "Diagnose the failure. Inspect code and traces, run tests if needed, explain the cause with evidence and propose a fix. No edits.",
     "build": "Make requested changes now with edit_code. Preserve unrelated edits. Never weaken tests. Use run_tests after edits. Inspect failures and repair the cause before finishing. Don't claim completion without verified changes.",
 }
@@ -187,7 +187,11 @@ class CodingRun:
 
     def _seed(self):
         self.rules = self.ws.rules()
-        if self.mode in {"plan", "review"} and SINGLE_READ.search(self.goal) and READ_TARGET.search(self.goal):
+        if (
+            self.mode in {"plan", "review"}
+            and SINGLE_READ.search(self.goal)
+            and READ_TARGET.search(self.goal)
+        ):
             # The requested excerpt is the evidence. Do not mix in a diff or unrelated file tails.
             return "Read the specified range once. Base your answer only on the numbered lines returned."
         tree = self.ws.overview(limit=100)
@@ -200,6 +204,16 @@ class CodingRun:
             )
         names = tree.splitlines()
         named = [name for name in names if name != "…" and name in self.goal]
+        if self.mode in {"plan", "review"} and not named and not SINGLE_READ.search(self.goal):
+            # Use the project overview for navigation. A README is not source evidence.
+            overview = next((p for p in names if p.lower() in {"readme.md", "readme.rst", "readme"}), None)
+            if overview:
+                try:
+                    intro = self.ws.read(overview)[:min(1800, self.profile.ctx // 5)]
+                except (OSError, ValueError):
+                    pass
+                else:
+                    context_data.append(f"Project overview from {overview} (verify in code):\n{intro}")
         manifests = {"package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod"}
         candidates = named + [name for name in names if name in manifests]
         if len(names) <= 16:
@@ -363,7 +377,10 @@ class CodingRun:
         for key, value in args.items():
             if type(value) is not (int if schema["properties"][key]["type"] == "integer" else str):
                 raise ValueError(f"Неверный тип {key}.")
-        self.project.notify(("Подзадача · " if self.child else "") + name + " " + args.get("path", ""))
+        detail = args.get("path", "")
+        if name == "search_code":
+            detail = f"{args.get('folder') or '.'} · {args['query']!r}"
+        self.project.notify((("Подзадача · " if self.child else "") + name + " " + detail).rstrip())
         if name == "read_code":
             return self._read(**args)
         if name == "list_files":
@@ -503,6 +520,8 @@ class CodingRun:
                 continue
             if response.tool_calls:
                 if final:
+                    if self.reads.stalls >= 2:
+                        return "Остановлен повторяющийся вызов. Модель не дала итоговый ответ.", False
                     return "Модель запросила инструмент вместо итогового ответа.", False
                 messages.append(history)
                 # Each model response starts a fresh batch. Failure skips only its remaining calls.
@@ -518,6 +537,11 @@ class CodingRun:
                             raise ValueError("Предыдущий вызов не выполнен. Перепроверьте состояние.")
                         if fn.error:
                             raise ValueError(fn.error)
+                        search = (
+                            self.reads.search_key(self.ws, fn.arguments)
+                            if readonly and fn.name == "search_code"
+                            else None
+                        )
                         if single_read and (attempted_read or fn.name != "read_code"):
                             result = "Skipped. The user limited this task to one read."
                             self.reads.stalls += 1
@@ -530,7 +554,10 @@ class CodingRun:
                         elif fn.name == "read_code" and self.reads.duplicate(self.ws, fn.arguments):
                             result = "Already visible above. Use the earlier result or request missing lines."
                             self.reads.stalls += 1
-                        elif self._check_repeat(key):
+                        elif search is not None and search in self.reads.searches:
+                            result = "Identical search result already visible. Use it or change the query."
+                            self.reads.stalls += 1
+                        elif search is None and self._check_repeat(key):
                             result = "Already applied. Do not repeat this edit."
                         else:
                             if single_read:
@@ -544,6 +571,8 @@ class CodingRun:
                                 path = fn.arguments["path"]
                                 self.reads.record(call.id, path, self.seen[path], shorten(result, 7000))
                             else:
+                                if search is not None:
+                                    self.reads.searches[search] = (call.id, shorten(result, 7000))
                                 self.reads.other_result(fn.name, result)
                             if fn.name in {"edit_code", "apply_patch"}:
                                 self.applied.add(key)
@@ -561,7 +590,11 @@ class CodingRun:
                         self._failed_edit(fn)
                         batch_failed = True
                         blocked = True  # Prevent a success report until a later call succeeds.
-                    path = fn.arguments.get("path", "") if isinstance(fn.arguments, dict) else ""
+                    path = (
+                        fn.arguments.get("path", fn.arguments.get("query", ""))
+                        if isinstance(fn.arguments, dict)
+                        else ""
+                    )
                     if not performed:
                         execution.emit("tool.skipped", name=fn.name, child=self.child)
                     notes = self.state["notes"]
@@ -630,6 +663,7 @@ class CodingRun:
                         }
                     )
                     continue
+            claims = claim_text(text, messages) if CLAIM.search(text) or TEST_CLAIM.search(text) else text
             if self.last_test and not self.last_test.ok:
                 if self.mode == "build" and not final and nudges < 2:
                     nudges += 1
@@ -641,10 +675,11 @@ class CodingRun:
                         }
                     )
                     continue
-                if self.mode == "build" or TEST_CLAIM.search(text):
-                    return "Результат проверки не подтверждён.\n" + shorten(
-                        self.last_test.report(), 1600
-                    ), False
+                if self.mode == "build" or TEST_CLAIM.search(claims):
+                    return (
+                        "Результат проверки не подтверждён.\n" + shorten(self.last_test.report(), 1600),
+                        False,
+                    )
             missing_edit = (
                 self.mode == "build"
                 and not changed
@@ -652,10 +687,19 @@ class CodingRun:
             )
             if (
                 not text
-                or (not changed and CLAIM.search(text))
-                or (TEST_CLAIM.search(text) and not (self.last_test and self.last_test.ok))
+                or (not changed and CLAIM.search(claims))
+                or (TEST_CLAIM.search(claims) and not (self.last_test and self.last_test.ok))
                 or missing_edit
             ):
+                if readonly and not final and self.reads.sources:
+                    answer_only = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Report only the observed facts. Do not claim you changed files or ran tests.",
+                        }
+                    )
+                    continue
                 if nudges < 2 and not final:
                     nudges += 1
                     messages.append(
@@ -667,8 +711,15 @@ class CodingRun:
                     continue
                 if missing_edit:
                     return "Изменения в файлах проекта не подтверждены.", False
-                if not text or CLAIM.search(text) or TEST_CLAIM.search(text):
-                    return "Не удалось подтвердить ответ модели.", False
+                if not text:
+                    return (
+                        "Модель вернула пустой ответ. Попробуйте /api или другой профиль через /model.",
+                        False,
+                    )
+                if TEST_CLAIM.search(claims):
+                    return "Модель сообщила об успехе, но запуск тестов не подтверждён.", False
+                if CLAIM.search(claims):
+                    return "Модель сообщила о выполнении, но изменения файлов не подтверждены.", False
                 return text, False
             if blocked:
                 error = next((note for note in reversed(self.state["notes"]) if " — Error:" in note), "")

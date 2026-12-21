@@ -33,7 +33,14 @@ def credential(*, create=False):
         else:
             with os.fdopen(fd, "w", encoding="ascii") as output:
                 output.write(secrets.token_urlsafe(32))
-    info = path.lstat()
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(
+            "Токен локального сервера ещё не создан. Для обычного чата запустите python -m dave "
+            "или python -m dave --api. Для фоновых заданий сначала запустите python -m dave serve "
+            "в отдельном терминале с тем же DAVE_HOME."
+        ) from exc
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1

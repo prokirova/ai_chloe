@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from .llm import chat as llm_chat, validate_profile
 
-from . import memory, tools, models, system, config, execution
+from . import memory, tools, models, system, config, execution, inventory
 from .registry import ToolRegistry, UncertainToolResult
 from .runtime import Journal, changed_files, digest, ordered_file_actions, outstanding
 from .config import BASE_PREDICT, DAVE_TIMEZONE, MAX_STEPS, MAX_TOOL_CHARS, NUM_CTX, THINK, local_now
@@ -60,6 +60,8 @@ You can only change anything by CALLING a tool.
 Never say a file was created, changed or a command was run unless a tool result confirms it.
 To create a file, use write_file.
 To replace a file, use write_file.
+list_dir only lists names. Check file_info before reporting dates or origin. Never infer ownership from a name.
+If the creation date, purpose or author cannot be verified, mark them unknown. Never substitute today's date.
 To append text, use append_file.
 To read the end of a text file, use read_file with tail_lines. If the preview was truncated, do not repeat it or run a shell command to read the end.
 When the user requests an exact output format, follow it. If asked for only a code or value, return just that text.
@@ -323,7 +325,7 @@ FINAL_STEP = (
 )
 
 # read-only tools: calling them again with the same arguments only wastes a step
-FILE_READS = {"read_file", "read_table", "list_dir", "read_formulas"}
+FILE_READS = {"read_file", "read_table", "list_dir", "file_info", "read_formulas"}
 REPEATABLE_READS = FILE_READS | {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements"}
 
 CONFIRM_REQUEST = re.compile(
@@ -404,18 +406,10 @@ class Agent:
                 return self.tools.system.permissions(tools.WORKDIR)
             if cmd == "/hardware":
                 return system.describe()
-            if cmd == "/models":
-                return "\n".join(f"{k} — {v.describe()}" for k, v in models.profiles().items())
-            if cmd == "/model":
-                key = arg or memory.model(session) or config.LLM_PROVIDER
-                profile = models.resolve(key)
-                if arg:
-                    if profile.provider != "ollama" and not config.PROVIDERS[profile.provider]["api_key"]:
-                        self.exit_code = 1
-                        return "Не настроен ключ провайдера."
-                    validate_profile(profile)
-                    memory.model(session, key)
-                return profile.describe()
+            if cmd in models.COMMANDS:
+                current = memory.model(session) or config.LLM_PROVIDER
+                _, reply = models.select(session, current, cmd, arg)
+                return reply
             if cmd == "/tasks":
                 rows = memory.tasks(session)
                 return "\n".join(
@@ -585,15 +579,42 @@ class Agent:
         text = memory.clean(text)
         if resume is None and not text.strip():
             return ""
+        self.operations = []
+        resumed = None
         key = memory.model(session)
-        if not key and (config.HOME / "models.json").is_file():
+        if not key and (config.LLM_PROVIDER != "ollama" or (config.HOME / "models.json").is_file()):
             key = config.LLM_PROVIDER
         try:
+            if resume is not None:
+                resumed = memory.begin(session, "", resume)
+                _, text, _ = resumed
+            request = inventory.parse(text) if not resumed or resumed[2].get("inventory") else None
+            if (
+                request
+                and self.allowed_tools is not None
+                and not {"list_dir", "file_info", "write_table"} <= self.allowed_tools
+            ):
+                raise ValueError("Для инвентаризации нужны инструменты работы с файлами и таблицами.")
             profile = self.profile or (models.resolve(key) if key else None)
-            number, text, state = memory.begin(session, text, resume)
-        except (ValueError, OSError) as exc:
-            return f"Ошибка: {exc}"
-        self.operations = []
+            if self.profile is None and not request:
+                host = (profile or models.resolve("ollama")).check_settings()
+                if host and not (
+                    confirm
+                    and confirm(
+                        f"Передать запрос, историю чата, факты и результаты инструментов на {host} для этого задания?"
+                    )
+                    is True
+                ):
+                    raise PermissionError("Передача данных отменена. Для локальной модели введите /local.")
+                if profile and profile.provider == "llama":
+                    profile = validate_profile(profile)
+            number, text, state = resumed or memory.begin(session, text)
+        except BaseException as exc:
+            if resumed:
+                memory.finish(resumed[0], session, keep=True)
+            if isinstance(exc, (ValueError, OSError)):
+                return f"Ошибка: {exc}"
+            raise
         self.tools.message_id = number
         self._state = state
         try:
@@ -601,14 +622,52 @@ class Agent:
             execution.check()
             if resume is not None and (stale := changed_files(state)):
                 memory.finish(number, session, keep=True)
-                return ("Сохранённые файлы изменились или недоступны: " + ", ".join(sorted(stale))
-                        + ". Продолжение остановлено до проверки.")
-            return self._execute(text, session, confirm, on_tool, profile, Journal(number, state), resume is not None)
+                return (
+                    "Сохранённые файлы изменились или недоступны: "
+                    + ", ".join(sorted(stale))
+                    + ". Продолжение остановлено до проверки."
+                )
+            return self._execute(
+                text, session, confirm, on_tool, profile, Journal(number, state), resume is not None, request
+            )
         except BaseException:
             memory.finish(number, session, keep=True)
             raise
 
-    def _execute(self, text, session, confirm, on_tool, profile, journal, resuming):
+    def _workspace_inventory(self, request, journal, on_tool):
+        session = self.tools.session
+        journal.state["inventory"] = True
+        memory.checkpoint(journal.number, journal.state)
+        try:
+            with execution.operation("tool", name="list_dir"):
+                if on_tool:
+                    on_tool("list_dir", {"path": "."})
+                rows, excluded = inventory.collect(self.tools, request)
+                self.operations.append(("list_dir", ".", True))
+            if not rows:
+                return self._finish(
+                    session,
+                    "Подходящих файлов с подтверждёнными данными нет. "
+                    "Таблица не записана. Для старых файлов авторство может быть неизвестно.",
+                    [],
+                    failed=True,
+                )
+            with execution.operation("tool", name="write_table") as status:
+                if on_tool:
+                    on_tool("write_table", {"path": request.path})
+                journal.before("write_table")
+                result = self.tools.write_table(request.path, inventory.COLUMNS, rows)
+                operation = classify(result)
+                status["ok"] = operation[0] == "table"
+                self.operations.append(("write_table", request.path, status["ok"]))
+            summary = f"Строк с данными — {len(rows)}."
+            if excluded:
+                summary += f" Не прошли проверку авторства или назначения — {excluded}."
+            return self._finish(session, summary if status["ok"] else "", [operation])
+        except (OSError, ValueError, RuntimeError) as exc:
+            return self._finish(session, f"Не удалось составить таблицу — {exc}", [], failed=True)
+
+    def _execute(self, text, session, confirm, on_tool, profile, journal, resuming, request=None):
         state = journal.state
         context_size = profile.ctx if profile else NUM_CTX
         self.tools.session = session
@@ -638,6 +697,9 @@ class Agent:
         self.tools.confirm = confirm_once_per_attempt
         self.tools.require_confirmation = execution.active() or bool(CONFIRM_REQUEST.search(text))
         self.tools.sending = bool(SEND_REQUEST.search(text))
+        self.tools.test_file = not request and bool(inventory.TEST_FILE.search(text))
+        if request:
+            return self._workspace_inventory(request, journal, on_tool)
         save_memory = bool(SAVE_MEMORY.search(text)) and not re.search(
             r"\b(?:не (?:запомни\w*|запоминай\w*|сохрани|добавь|запиши|учти)|"
             r"(?:do not|don't|never) (?:remember|memorize|save)|(?:do|did|can) you (?:still )?remember|"

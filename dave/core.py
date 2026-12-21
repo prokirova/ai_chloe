@@ -1,8 +1,8 @@
 """Conversation entry point used by CLI, Telegram and background workers."""
 
-from . import memory
+from . import memory, models
 
-COMMANDS = {"/model", "/models", "/tasks", "/resume", "/discard", "/hardware", "/permissions"}
+COMMANDS = models.COMMANDS | {"/tasks", "/resume", "/discard", "/hardware", "/permissions"}
 
 
 def respond(agent, text, session, confirm, *, literal=False):

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import ollama
 from ollama import ResponseError
-from openai import OpenAI, RateLimitError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 
 from .local_server import server
 from .config import LLM_PROVIDER, MODEL, THINK, PROVIDERS
@@ -275,7 +275,8 @@ def _complete_zai(create, request):
                 if isinstance(error, dict):
                     code = str(error.get("code") or "")
             if code and code not in {"1302", "1305", "429"}:
-                raise RuntimeError(f"Z.ai отклонил запрос (HTTP 429, код {code}): {exc.message}") from exc
+                detail = f", код {code}" if code.isdecimal() and len(code) <= 8 else ""
+                raise RuntimeError(f"Z.ai отклонил запрос (HTTP 429{detail}). Проверьте лимиты API.") from exc
 
             wait = delay
             try:
@@ -412,7 +413,23 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
     create = client.chat.completions.create
     if profile and profile.gguf and options.get("stream_local"):
         return _local_stream(create, request, len(messages))
-    response = _complete_zai(create, request) if provider == "zai" else create(**request)
+    try:
+        response = _complete_zai(create, request) if provider == "zai" else create(**request)
+    except (APIStatusError, APIConnectionError) as exc:
+        if provider == "llama":
+            raise  # The local runtime also parses the server's context limit.
+        # A remote error body can echo credentials or part of the user's prompt.
+        status = getattr(exc, "status_code", None)
+        reason = {
+            400: "Проверьте параметры модели и размер запроса.",
+            401: "Проверьте ключ API в .env.",
+            403: "Проверьте доступ к выбранной модели.",
+            404: "Проверьте адрес API и название модели.",
+        }.get(status, "Проверьте подключение и доступность провайдера.")
+        if isinstance(exc, APITimeoutError):
+            reason = "Истекло время ожидания ответа."
+        code = f" (HTTP {status})" if status else ""
+        raise RuntimeError(f"{provider}/{spec['model']}{code}. {reason} Вернуться к локальной модели — /local.") from None
 
     if not response.choices:
         raise ValueError("Провайдер вернул пустой набор ответов.")
@@ -423,6 +440,7 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
 
 def validate_profile(profile):
     """Validate the model and cap its context at the server's active window."""
+    profile.check_settings()
     if profile.gguf:
         from .local_server import executable, gguf_path
         gguf_path(profile.gguf)

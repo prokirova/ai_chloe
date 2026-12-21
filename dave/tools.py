@@ -3,6 +3,8 @@ import datetime as dt
 from contextvars import ContextVar
 from contextlib import contextmanager
 import json
+import logging
+import sqlite3
 import os
 import re
 import tempfile
@@ -307,7 +309,7 @@ def _check_destination(path, original):
 
 
 @contextmanager
-def _staged_file(path, original):
+def _staged_file(path, original, owner=None):
     """Replace only the version seen before loading the file or asking for consent."""
     _check_destination(path, original)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as temp:
@@ -323,16 +325,19 @@ def _staged_file(path, original):
                 staged.rename(path)  # Windows rename fails if the destination already exists.
             else:
                 os.link(staged, path)
+                staged.unlink()  # Capture the version after the temporary hard link is gone.
+            if owner is not None:
+                owner._published(path, original)
     finally:
         staged.unlink(missing_ok=True)
 
 
-def _save_workbook(workbook, path, sheet, bounds, original):
+def _save_workbook(workbook, path, sheet, bounds, original, owner):
     """Verify the edited range in a staged workbook before replacing the file."""
     from openpyxl import load_workbook
     from math import isclose
 
-    with _staged_file(path, original) as staged:
+    with _staged_file(path, original, owner) as staged:
         workbook.save(staged)
         check = load_workbook(staged, read_only=True)
         try:
@@ -515,7 +520,7 @@ class Browser:
 
 
 TOOL_GROUPS = {
-    "files": {"list_dir", "read_file", "write_file", "append_file"},
+    "files": {"list_dir", "file_info", "read_file", "write_file", "append_file"},
     "tables": {"read_table", "write_table", "write_cell", "read_formulas", "set_formula", "fill_formula"},
     "web": {"web_search", "fetch_url", "browser_open", "browser_text", "browser_elements", "browser_click", "browser_fill"},
     "desktop": {"open_app", "list_apps", "close_app", "list_windows", "switch_window", "screen_read",
@@ -546,6 +551,7 @@ class Tools:
     def __init__(self, system=None):
         self.session = "cli"
         self.message_id = None
+        self.test_file = False
         self.selected_group = None
         self.groups = set()
         self.pending_steps = []
@@ -559,7 +565,33 @@ class Tools:
         self.system = system or SystemTools()
         self.desktop = self.system.desktop
 
+    def _published(self, path, previous):
+        # Recording provenance must never turn a committed write into a retry.
+        try:
+            version = _file_version(path)
+            if version is not None:
+                memory.record_file(self.session, path, previous, version, self.test_file)
+        except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).warning("Не удалось сохранить сведения о происхождении файла.")
+
     # ---- files ----
+    def file_info(self, path):
+        p = _safe_path(path)
+        if not p.is_file():
+            raise ValueError("Укажите существующий обычный файл.")
+        info = p.stat()
+        origin = memory.file_origin(self.session, p, _version(info))
+        birth = getattr(info, "st_birthtime", None)
+        zone = local_now().tzinfo
+        return json.dumps({
+            "name": p.name,
+            "bytes": info.st_size,
+            "created": dt.datetime.fromtimestamp(birth, zone).isoformat() if birth is not None else None,
+            "modified": dt.datetime.fromtimestamp(info.st_mtime, zone).isoformat(),
+            "creator": "Chloe (current session)" if origin else None,
+            "test_request": origin["test_file"] if origin else None,
+        }, ensure_ascii=False)
+
     def list_dir(self, path=".", **kw):
         if not path or path.strip().lower() in ("workspace", "workdir", "working folder", "work folder"):
             path = "."
@@ -716,7 +748,7 @@ class Tools:
         p.parent.mkdir(parents=True, exist_ok=True)
 
         if p.suffix.lower() == ".csv":
-            with _staged_file(p, original) as staged:
+            with _staged_file(p, original, self) as staged:
                 with staged.open("w", encoding="utf-8-sig", newline="") as f:
                     writer = csv.writer(f)
                     writer.writerow(columns)
@@ -754,7 +786,7 @@ class Tools:
                 for cell in row:
                     cell.alignment = alignment
             _save_workbook(workbook, p, worksheet, dict(min_row=1, max_row=len(rows) + 1,
-                                                        min_col=1, max_col=len(columns)), original)
+                                                        min_col=1, max_col=len(columns)), original, self)
             workbook.close()
 
         return (
@@ -817,7 +849,7 @@ class Tools:
 
             sheet_name = ws.title
             edited = ws[cell]
-            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original)
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original, self)
 
             return (
                 f"Cell updated successfully.\n"
@@ -880,7 +912,7 @@ class Tools:
             wb.calculation.calcMode = "auto"
 
             edited = ws[cell]
-            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original)
+            _save_workbook(wb, p, ws, dict(min_row=edited.row, max_row=edited.row, min_col=edited.column, max_col=edited.column), original, self)
             wb.close()
 
             return (
@@ -974,7 +1006,7 @@ class Tools:
             wb.calculation.forceFullCalc = True
             wb.calculation.calcMode = "auto"
 
-            _save_workbook(wb, p, ws, dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col), original)
+            _save_workbook(wb, p, ws, dict(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col), original, self)
             wb.close()
 
             return (
@@ -1113,7 +1145,7 @@ class Tools:
 
         p.parent.mkdir(parents=True, exist_ok=True)
         data = content.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
-        with _staged_file(p, original) as staged:
+        with _staged_file(p, original, self) as staged:
             staged.write_bytes(data)
             if staged.read_bytes() != data:
                 raise ValueError("Saved file content differs from the requested text.")
@@ -1171,6 +1203,7 @@ class Tools:
                     file.seek(start)
                     if file.read(len(data)) != data:
                         return "Unverified: appended content differs from the requested text."
+                self._published(p, original)
         except OSError as exc:
             return f"Unverified: check the file before retrying the append. {exc}"
 
@@ -1431,7 +1464,8 @@ SCHEMAS = [
            }, "required": ["tool"], "additionalProperties": False},
        }}),
     _t("recall", "Search saved facts and earlier messages from this conversation.", {"query": "Search words"}),
-    _t("list_dir", "List files in a folder.", {"path": "Folder path. Leave empty or use . for the working folder"}, []),
+    _t("file_info", "Verified creation and modification times, size and known origin. Null means unknown.", {"path": "File path"}),
+    _t("list_dir", "List names only. Use file_info to check dates and origin.", {"path": "Folder path. Leave empty or use . for the working folder"}, []),
     _t("read_file", "Read the start or end of a text file. For the last lines, set tail_lines. No shell needed.",
        {"path": "File path", "tail_lines": {"type": "integer", "description": "Read the last 1-200 lines."}},
        ["path"]),

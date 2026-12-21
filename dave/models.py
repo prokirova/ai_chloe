@@ -4,8 +4,13 @@ import json
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import config
+
+COMMANDS = {"/model", "/models", "/api", "/local"}
+LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+LABELS = {"api": "API", "local": "локальная модель", "remote": "удалённый сервер"}
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,41 @@ class Profile:
     def describe(self):
         source = " · GGUF" if self.gguf else ""
         return f"{self.provider}/{self.model} · ctx={self.ctx} think={int(self.think)} predict={self.predict}{source}"
+
+    @property
+    def remote_host(self):
+        if self.gguf:
+            return None
+        url = (
+            os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+            if self.provider == "ollama"
+            else config.PROVIDERS[self.provider]["base_url"]
+        )
+        endpoint = urlsplit(url if "://" in url else "//" + url)
+        if (
+            not endpoint.hostname
+            or endpoint.username
+            or endpoint.password
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise ValueError("Проверьте адрес провайдера. Укажите ключ отдельно от URL.")
+        if endpoint.hostname in LOCAL_HOSTS:
+            return None
+        if self.provider not in {"ollama", "llama"} and endpoint.scheme != "https":
+            raise ValueError("Для внешнего API нужен адрес HTTPS.")
+        return endpoint.hostname
+
+    @property
+    def kind(self):
+        if self.provider not in {"ollama", "llama"}:
+            return "api"
+        return "remote" if self.remote_host else "local"
+
+    def check_settings(self):
+        if self.provider != "ollama" and not config.PROVIDERS[self.provider]["api_key"].strip():
+            raise ValueError(f"Добавьте DAVE_{self.provider.upper()}_KEY в .env и перезапустите Chloe.")
+        return self.remote_host
 
 
 def profiles(*, profile_file=None):
@@ -70,9 +110,62 @@ def profiles(*, profile_file=None):
 
 def resolve(key, *, profile_file=None):
     available = profiles(profile_file=profile_file)
+    return _resolve(key, available)
+
+
+def _resolve(key, available):
     if key in available:
         return available[key]
     provider, sep, model = key.partition("/")
     if sep and provider in available and provider in ("ollama", *config.PROVIDERS):
+        if not model or len(key) > 160 or not model.isprintable() or any(c.isspace() for c in model):
+            raise ValueError("Укажите имя модели без пробелов в формате провайдер/модель.")
         return replace(available[provider], model=model, gguf=None)
     raise ValueError(f"Неизвестный профиль {key}. Список доступен через /models.")
+
+
+def select(session, current, command, argument=""):
+    """Use the same switch in standalone chat, projects and server sessions."""
+    from . import llm, memory
+
+    available = profiles()
+    if command == "/models":
+        lines = [f"Текущая модель · {current}", "/api [модель] · /local [профиль] · /model профиль"]
+        for name, profile in available.items():
+            try:
+                profile.check_settings()
+                label = LABELS[profile.kind]
+            except ValueError as exc:
+                label = str(exc)
+            lines.append(f"{'*' if name == current else ' '} {name} — {profile.describe()} · {label}")
+        return current, "\n".join(lines)
+    if command == "/model" and not argument:
+        profile = _resolve(current, available)
+        if profile.provider == "llama" and not profile.gguf and not profile.remote_host:
+            try:
+                profile = llm.validate_profile(profile)
+            except ValueError as exc:
+                return current, f"{profile.provider}/{profile.model} · {exc} Переключиться на API — /api."
+        return current, profile.describe()
+
+    try:
+        previous = _resolve(current, available).kind
+    except ValueError:
+        previous = None  # A removed profile must not prevent switching away.
+    key = argument
+    if command in {"/api", "/local"}:
+        kind = command[1:]
+        if not key:
+            local = config.LLM_PROVIDER if config.LLM_PROVIDER in {"llama", "ollama"} else "llama"
+            fallback = "zai" if kind == "api" else local
+            key = current if previous == kind else memory.preferred_model(session, kind) or fallback
+        elif command == "/api" and key not in available and key.startswith("glm-"):
+            key = "zai/" + key
+    profile = _resolve(key, available)
+    if command in {"/api", "/local"} and profile.kind != command[1:]:
+        raise ValueError(f"Этот профиль не подходит для {command}. Выберите профиль через /models.")
+    profile = llm.validate_profile(profile)
+    choices = [(previous, current)] if previous else []
+    choices.append((profile.kind, key))
+    memory.model(session, key, choices=choices)
+    return key, f"{profile.describe()} · {LABELS[profile.kind]}"

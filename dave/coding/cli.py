@@ -11,7 +11,7 @@ from .project import MODES, Project
 
 def interact(project):
     safe_print(project.command("/project"))
-    safe_print("/help · /mode plan|build|debug|review · /multi · /close")
+    safe_print("/help · /api · /local · /models · /mode plan|build|debug|review · /multi · /close")
     while True:
         try:
             line = memory.clean(input(f"{project.mode} > ")).strip()

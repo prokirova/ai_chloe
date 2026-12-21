@@ -1,6 +1,7 @@
+import argparse
 import sys
 
-from . import core, memory
+from . import config, core, memory, models
 from .agent import Agent
 from .answers import is_yes
 
@@ -17,17 +18,29 @@ def read_input(prompt):
 
 
 def confirm(q):
-    ans = read_input(f"\n⚠️  {q}\n   Allow? [y/N] ")
-    ok = is_yes(ans)
-    if not ok:
-        print(f"   (got {ans!r} - treated as NO. Type y or yes to allow)")
-    return ok
+    return is_yes(read_input(f"\n⚠️  {q}\n   Разрешить? [да/Нет] "))
 
 
-def main():
+def main(argv=()):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure") and not stream.isatty():
             stream.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(prog="python -m dave")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--api", action="store_const", dest="switch", const="/api")
+    choice.add_argument("--local", action="store_const", dest="switch", const="/local")
+    choice.add_argument("--model")
+    options = parser.parse_args(argv)
+    if options.switch or options.model is not None:
+        try:
+            models.select(
+                "cli",
+                memory.model("cli") or config.LLM_PROVIDER,
+                options.switch or "/model",
+                options.model or "",
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     try:
         _loop()
     except (QuitRequested, EOFError):
@@ -36,7 +49,9 @@ def main():
 
 def _loop():
     agent = Agent()
-    print("Chloe · /project [path] /model /models /hardware /permissions /tasks /resume [id] /discard <id> /new  /facts  /forget <id>  /multi  /quit")
+    current = memory.model("cli") or config.LLM_PROVIDER
+    print(f"Chloe · {current} · /api /local /model /models /project [путь]")
+    print("/hardware /permissions /tasks /resume [id] /discard <id> /new /facts /forget <id> /multi /quit")
     while True:
         try:
             text = read_input("\nyou > ").strip()
@@ -49,6 +64,7 @@ def _loop():
             continue
         if text.split()[0] == "/project":
             from .coding.cli import main as project_main
+
             parts = text.split(maxsplit=1)
             project_main(["--", parts[1].strip('"') if len(parts) == 2 else "."])
             continue

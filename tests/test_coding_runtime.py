@@ -371,9 +371,12 @@ def test_edit_requires_fresh_read_after_concurrent_update(project, monkeypatch):
 
 
 def test_repeated_search_has_hard_stop(project, monkeypatch):
+    executed = []
+    project.notify = executed.append
     calls = backend(monkeypatch, *[("search_code", {"query": "xyz"})] * 8)
     reply = project.command("/plan найди xyz")
-    assert "повторяющийся вызов" in reply and len(calls) == 5
+    assert "повторяющийся вызов" in reply and len(calls) == 4
+    assert len(executed) == 1 and not calls[-1][1]
 
 
 def test_delegate_propagates_failure_without_polluting_project_history(project, monkeypatch):
@@ -676,3 +679,66 @@ def test_repeat_limits_distinguish_reads_tests_and_applied_edits(project):
     run.calls[tests] += 1
     with pytest.raises(Declined):
         run._check_repeat(tests)
+
+
+def test_review_can_quote_creation_fields_without_claiming_a_write(project, monkeypatch):
+    sql = "created REAL NOT NULL, updated REAL NOT NULL"
+    (project.workspace.root / "schema.sql").write_text(sql)
+    answer = "SQLite. Поля `created` и `updated`:\n```sql\n" + sql + "\n```"
+    calls = backend(monkeypatch, ("read_code", {"path": "schema.sql"}), answer)
+    assert project.command("/review Покажи схему из schema.sql") == answer
+    assert not project.exit_code and len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "answer,reason",
+    [
+        ("", "пустой ответ"),
+        ("I created a file.", "изменения файлов"),
+        ("```py\nI created a file.\n```", "изменения файлов"),
+        ("Тесты прошли", "запуск тестов"),
+    ],
+)
+def test_reason_for_rejected_review_answer(project, monkeypatch, answer, reason):
+    backend(monkeypatch, read_range(end=1), answer)
+    report = project.command("/review Вызови read_code один раз для app.py со строк 1 по 1")
+    assert project.exit_code and reason in report
+
+
+def test_repeated_search_skips_only_visible_unchanged_scope(project, monkeypatch):
+    done = []
+    project.notify = done.append
+    search = ("search_code", {"query": "x=1"})
+    alternate = ("search_code", {"query": "X=1", "folder": "."})
+    calls = backend(monkeypatch, search, alternate, search, "Нашёл в app.py.")
+    assert project.command("/review Найди x=1") == "Нашёл в app.py."
+    assert len(done) == 1 and "x=1" in done[0] and not calls[-1][1]
+
+
+def test_changed_search_scope_is_not_a_duplicate(project, monkeypatch):
+    done = []
+    project.notify = done.append
+    search = ("search_code", {"query": "xyz"})
+
+    def steps():
+        yield search
+        (project.workspace.root / "new.py").write_text("xyz = 1")
+        yield search
+        yield "Есть совпадения."
+
+    stream = steps()
+
+    def chat(messages, tools, options, profile):
+        action = next(stream)
+        if isinstance(action, str):
+            assert "new.py:1:xyz" in str(messages)
+            return llm._response(SimpleNamespace(content=action), len(messages), "fake")
+        name, args = action
+        fn = SimpleNamespace(name=name, arguments=json.dumps(args))
+        return llm._response(
+            SimpleNamespace(content="", tool_calls=[SimpleNamespace(function=fn)]), len(messages), "fake"
+        )
+
+    monkeypatch.setattr(llm, "chat", chat)
+    assert project.command("/review Найди xyz") == "Есть совпадения."
+    assert len(done) == 2

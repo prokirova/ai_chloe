@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS tasks(
  session TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER, started REAL
 );
 CREATE TABLE IF NOT EXISTS models(session TEXT PRIMARY KEY, profile TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_choices(
+ session TEXT NOT NULL, kind TEXT NOT NULL, profile TEXT NOT NULL, PRIMARY KEY(session,kind)
+);
+CREATE TABLE IF NOT EXISTS file_origins(
+ session TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL, test_file INTEGER NOT NULL,
+ PRIMARY KEY(session,path)
+);
 CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session,id);
 """)
 
@@ -69,7 +76,7 @@ def isolated(session):
 
 def remove_session(session):
     with _lock, _db:
-        for table in ("tasks", "messages", "models", "session_facts"):
+        for table in ("tasks", "messages", "models", "model_choices", "session_facts", "file_origins"):
             _db.execute(f"DELETE FROM {table} WHERE session=?", (session,))
 
 
@@ -126,12 +133,39 @@ def search(query, session=None, limit=6, before=None):
     return [(kind, body) for kind, body, _ in rows]
 
 
-def model(session, key=None):
+def model(session, key=None, *, choices=()):
     with _lock, _db:
         if key is not None:
             _db.execute("INSERT OR REPLACE INTO models VALUES(?,?)", (session, key))
+            _db.executemany("INSERT OR REPLACE INTO model_choices VALUES(?,?,?)",
+                            [(session, kind, name) for kind, name in choices])
         row = _db.execute("SELECT profile FROM models WHERE session=?", (session,)).fetchone()
         return row[0] if row else None
+
+
+def preferred_model(session, kind):
+    with _lock:
+        row = _db.execute("SELECT profile FROM model_choices WHERE session=? AND kind=?",
+                          (session, kind)).fetchone()
+    return row[0] if row else None
+
+
+def record_file(session, path, previous, version, test_file):
+    """An edit must never turn someone else's file into a Chloe creation."""
+    with _lock, _db:
+        if previous is None:
+            _db.execute("INSERT OR REPLACE INTO file_origins VALUES(?,?,?,?)",
+                        (session, str(path), json.dumps(version), int(test_file)))
+        else:
+            _db.execute("UPDATE file_origins SET version=? WHERE session=? AND path=? AND version=?",
+                        (json.dumps(version), session, str(path), json.dumps(previous)))
+
+
+def file_origin(session, path, version):
+    with _lock:
+        row = _db.execute("SELECT test_file FROM file_origins WHERE session=? AND path=? AND version=?",
+                          (session, str(path), json.dumps(version))).fetchone()
+    return {"test_file": bool(row[0])} if row else None
 
 
 def tasks(session):

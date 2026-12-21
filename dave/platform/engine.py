@@ -1,9 +1,8 @@
 """Bind durable session settings to the existing personal and coding engines."""
 
 import os
-from urllib.parse import urlsplit
 
-from .. import config, core, execution, llm, memory, models, tools
+from .. import core, execution, memory, models, tools
 from ..agent import Agent
 from ..coding.project import MODES, Project
 from ..coding.workspace import Workspace, fingerprint
@@ -16,21 +15,6 @@ def session_key(session):
         identity = fingerprint(os.path.normcase(session["project"]).encode())
         return f"coding:{key}:{identity}"
     return key
-
-
-def _profile(key, confirm):
-    profile = models.resolve(key)
-    if not profile.gguf:
-        url = (
-            os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-            if profile.provider == "ollama"
-            else config.PROVIDERS[profile.provider]["base_url"]
-        )
-        host = urlsplit(url if "://" in url else "//" + url).hostname
-        if host not in {"127.0.0.1", "localhost", "::1"}:
-            if not confirm(f"Передать историю сессии и результаты инструментов на {host} для этого задания?"):
-                raise PermissionError("Передача данных отменена.")
-    return llm.validate_profile(profile)
 
 
 class Engine:
@@ -60,8 +44,7 @@ class Engine:
                 raise ValueError("Недопустимый режим проекта.")
         elif session["mode"] != "chat":
             raise ValueError("Для режима программирования нужен проект.")
-        if session["model"] not in models.profiles():
-            raise ValueError("Неизвестный профиль модели.")
+        models.resolve(session["model"])
         self.registry.select(session["extensions"])
 
     def close(self, sid):
@@ -89,9 +72,6 @@ class Engine:
                 return result, True
             text = request["text"]
             literal = request.get("literal", False)
-            command, *rest = text.strip().split(maxsplit=1)
-            if not literal and command.lower() == "/model" and rest and rest[0] not in models.profiles():
-                raise ValueError("Выберите профиль из /models.")
             if session["project"]:
                 project = self.open_projects.get(session["id"])
                 if not project:
@@ -120,10 +100,7 @@ class Engine:
                     project.confirm = lambda _: False
             token = tools.workspace_only.set(True)
             try:
-                profile = None
-                if task_id is not None or literal or command not in core.COMMANDS | {"/facts", "/forget"}:
-                    profile = _profile(session["model"], confirm)
-                agent = Agent(profile, self.allowed.union(registry.names()), registry=registry)
+                agent = Agent(allowed_tools=self.allowed.union(registry.names()), registry=registry)
                 memory.model(key, session["model"])
                 if task_id is not None:
                     result = agent.run("", key, confirm, resume=task_id)

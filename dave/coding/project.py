@@ -1,11 +1,9 @@
 """Project operations shared by the coding loop and user commands."""
 
-import os
 import re
 import shlex
 import sqlite3
 import subprocess
-from urllib.parse import urlsplit
 
 from .. import config, memory, models, execution
 from ..registry import ToolRegistry
@@ -24,7 +22,7 @@ HELP = """/mode plan|build|debug|review · /plan /build /debug /review [зада
 /patch файл.diff · /checkpoint [метка] · /checkpoints · /rollback [номер]
 /test [команда] · /testcmd [команда|auto] · /inspect [файл] · /delegate задание
 /start имя программа аргументы · /send имя текст · /output имя · /stop имя · /terminals
-/model [имя] · /models · /new · /project · /help · /close"""
+/model [имя] · /models · /api [модель] · /local [профиль] · /new · /project · /help · /close"""
 LOCAL_TASKS = "/tasks · /resume [номер] · /discard номер"
 SERVER_TASKS = "/jobs · /pause ID · /resume ID · /cancel ID · /follow ID · /history · /tools"
 
@@ -102,21 +100,14 @@ class Project:
         execution.check()
 
     def profile(self):
-        profile = models.resolve(self.model)
-        if profile.provider == "ollama":
-            url = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-        else:
-            url = config.PROVIDERS[profile.provider]["base_url"]
-        host = urlsplit(url if "://" in url else "//" + url).hostname
-        if not profile.gguf and host not in {"localhost", "::1", "127.0.0.1"}:
-            self.approve(
-                f"Передавать содержимое проекта и результаты инструментов на {host} для этого задания?"
-            )
-        if profile.provider == "llama":
-            from ..llm import validate_profile
+        from ..llm import validate_profile
 
-            return validate_profile(profile)
-        return profile
+        profile = models.resolve(self.model)
+        if host := profile.remote_host:
+            self.approve(
+                f"Передать запрос, контекст проекта и результаты инструментов на {host} для этого задания?"
+            )
+        return validate_profile(profile)
 
     def write(self, changes, label, checkpoint=None, *, before_write=None, rules=None):
         self.require("build")
@@ -195,17 +186,9 @@ class Project:
             return HELP + "\n" + (SERVER_TASKS if execution.active() else LOCAL_TASKS)
         if cmd == "project":
             return f"{ws.root} · {self.mode} · {self.model}"
-        if cmd == "models":
-            return "\n".join(f"{k} — {v.describe()}" for k, v in models.profiles().items())
-        if cmd == "model":
-            from ..llm import validate_profile
-
-            profile = models.resolve(arg or self.model)
-            if arg:
-                profile = validate_profile(profile)
-                memory.model(self.session, arg)
-                self.model = arg
-            return profile.describe()
+        if "/" + cmd in models.COMMANDS:
+            self.model, reply = models.select(self.session, self.model, "/" + cmd, arg)
+            return reply
         if cmd == "tree":
             return ws.overview(arg.strip('"'), 400)
         if cmd == "read":

@@ -44,7 +44,9 @@ def run(client, args):
     sid = session["id"]
     safe_print(f"Chloe · {sid} · {session['mode']} · {session['model']}")
     if args.task is None:
-        safe_print("/history /tools /tool <name> <json> /jobs /pause /resume /cancel /follow /new /quit")
+        safe_print(
+            "/api /local /model /models /history /tools /tool <name> <json> /jobs /pause /resume /cancel /follow /new /quit"
+        )
     while True:
         try:
             text = (args.task if args.task is not None else input("you > ")).strip()
@@ -101,8 +103,14 @@ def main(argv=None):
     try:
         with Client(args.port) as client:
             return run(client, args)
+    except httpx.ConnectError:
+        safe_print(
+            f"Сервер Chloe недоступен. В другом терминале запустите python -m dave serve --port {args.port}. "
+            "Для чата без сервера используйте python -m dave или python -m dave --api."
+        )
+        return 1
     except (ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
-        safe_print(f"Не удалось подключиться к Chloe. Запустите python -m dave serve. {exc}")
+        safe_print(str(exc))
         return 1
     except KeyboardInterrupt:
         return 130
