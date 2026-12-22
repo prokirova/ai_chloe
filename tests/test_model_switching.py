@@ -176,7 +176,7 @@ def test_cli_switch_on_startup_without_inference(tmp_path):
             [sys.executable, "-m", "dave", *args],
             env=env,
             input="/quit\n",
-            text=True,
+            encoding="utf-8",  # dave.cli always writes UTF-8 to a pipe, including on Windows.
             capture_output=True,
             check=True,
             timeout=20,

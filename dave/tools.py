@@ -292,7 +292,10 @@ _publish_lock = threading.Lock()
 
 
 def _version(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # On Windows 3.12 stat and fstat may report different meanings of ctime
+    # (creation vs. metadata change). Both expose the same explicit birth time.
+    stamp = info.st_birthtime_ns if os.name == "nt" and hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp
 
 
 def _file_version(path):
@@ -1196,9 +1199,10 @@ class Tools:
                 _check_destination(p, original)
                 flags |= getattr(os, "O_NOFOLLOW", 0)
                 with os.fdopen(os.open(p, flags), "r+b") as file:
+                    start = file.seek(0, os.SEEK_END)
+                    _check_destination(p, original)
                     if _version(os.fstat(file.fileno())) != original:
                         raise ValueError("Файл изменился перед добавлением текста.")
-                    start = file.seek(0, os.SEEK_END)
                     file.write(data)
                     file.seek(start)
                     if file.read(len(data)) != data:

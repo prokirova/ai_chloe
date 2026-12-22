@@ -6,7 +6,7 @@ import sys
 import httpx
 
 from ..console import confirm, safe_print
-from .client import Client
+from .client import UNAVAILABLE, Client
 
 
 def progress(event):
@@ -76,7 +76,7 @@ def run(client, args):
             if args.task is not None:
                 return 130
         except (ValueError, RuntimeError, httpx.HTTPError) as exc:
-            safe_print(str(exc))
+            safe_print(UNAVAILABLE if isinstance(exc, httpx.HTTPError) else str(exc))
             if args.task is not None:
                 return 1
 
@@ -103,13 +103,13 @@ def main(argv=None):
     try:
         with Client(args.port) as client:
             return run(client, args)
-    except httpx.ConnectError:
+    except httpx.HTTPError:
         safe_print(
             f"Сервер Chloe недоступен. В другом терминале запустите python -m dave serve --port {args.port}. "
             "Для чата без сервера используйте python -m dave или python -m dave --api."
         )
         return 1
-    except (ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         safe_print(str(exc))
         return 1
     except KeyboardInterrupt:

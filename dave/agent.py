@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from urllib.parse import urlsplit
 
-from .llm import chat as llm_chat, validate_profile
+from .llm import chat as llm_chat, model_error, validate_profile
 
 from . import memory, tools, models, system, config, execution, inventory
 from .registry import ToolRegistry, UncertainToolResult
@@ -147,15 +147,45 @@ SECTION_GROUPS = {
 SYSTEM_PARTS = [(section, next((group for heading, group in SECTION_GROUPS.items() if section.startswith(heading)), None))
                 for section in SYSTEM.split("\n\n")]
 
+# Whole predicates only. "При создании", "подтвердите" and "confirmation"
+# describe a procedure, not a result.
 CLAIM = re.compile(
-    r"обновл|создан|создал|записан|записал|сохранен|сохранён|сохранил|"
-    r"удален|удалён|удалил|выполнен|выполнил|готово|подтверд|"
-    r"\bоткрыл|\bоткрыт[оаы]?\b|\bзапустил|\bзапущен|\bзакрыл|"
-    r"\bзакрыт[оаы]?\b|\bнажал|\bкликнул|\bввёл|\bввел|\bпереключил|"
-    r"updated|created|saved|written|wrote|deleted|executed|done|"
-    r"confirm|opened|launched|started|closed|clicked|typed|switched",
-    re.I,
+    r"\b(?:готово|"
+    r"(?:обновил|создал|записал|сохранил|удалил|выполнил|подтвердил|изменил|поменял|сменил|"
+    r"открыл|запустил|закрыл|нажал|кликнул|вв[её]л|переключил|сделал)[аи]?|"
+    r"(?:создан|записан|обновл[её]н|сохран[её]н|удал[её]н|выполнен|подтвержд[её]н|"
+    r"измен[её]н|поменян|смен[её]н|открыт|запущен|закрыт|сделан)[оаы]?|"
+    r"updated|changed|created|saved|written|wrote|deleted|executed|done|"
+    r"confirmed|opened|launched|started|closed|clicked|typed|switched)\b",
+    re.IGNORECASE,
 )
+NON_ASSERTION = re.compile(
+    r"\b(?:(?:не|не был[аои]?|будет|будут|может быть|вы(?: уже)?|never|not(?: yet)?(?: be| been)?|"
+    r"(?:will|can|cannot|can't|should|must) be|you(?: have|'ve)?)\s+(?:успешно |successfully )?|"
+    r"(?:если|когда|после того,? как|if|when|once|after)\b[^,.!?;:—–\n]{0,80}|"
+    r"(?:нажмите|кнопк[ау]|click|press)\s+[«\"“]?)$",
+    re.IGNORECASE,
+)
+HOW_TO = re.compile(
+    r"^(?:(?:подскажи|расскажи|скажи|объясни)(?:те)?[,\s]+(?:пожалуйста[,\s]+)?)?"
+    r"(?:как\s+(?:(?:мне|можно|лучше|самому|самой)\s+)*\w+(?:ть(?:ся)?|ти|чь)|how (?:to|do i|can i))\b",
+    re.IGNORECASE,
+)
+BOT_ID_CHANGE = re.compile(
+    r"(?:пожалуйста[,\s]+)?(?:измени(?:ть)?|смени(?:ть)?|поменя(?:й|ть))\s+"
+    r"(?:id|айди|идентификатор)\s+(?:(?:телеграмм?|telegram)[ -])?бота"
+    r"(?:\s+в\s+(?:телеграмм?е?|telegram))?[.!?]*", re.IGNORECASE,
+)
+
+
+def claims_action(content):
+    """Check each clause so a condition cannot mask a later success claim."""
+    content = re.sub(r"[*_`]", "", content)
+    return any(
+        not NON_ASSERTION.search(content[max(0, m.start() - 100):m.start()])
+        for m in CLAIM.finditer(content)
+    )
+
 
 ASKS = re.compile(
     r"не могу|не удалось|не получится|предостав|укажите|сообщите|"
@@ -299,6 +329,11 @@ NUDGE = (
     "Only answer in text if no action is needed."
 )
 
+NUDGE_GUIDANCE = (
+    "SYSTEM: The user asked for instructions. Explain how to do it or ask for missing details. "
+    "Do not perform actions or say you have done so."
+)
+
 NUDGE_DESKTOP = (
     "SYSTEM: You have not used any tool. "
     "Call screen_read and perform the requested action yourself. "
@@ -432,19 +467,19 @@ class Agent:
             return f"Ошибка: {exc}"
         return self.run(text, session, confirm, on_tool)
 
-    def _system(self, query="", groups=None):
+    def _system(self, query="", groups=None, *, guidance=False):
         today = local_now().date()
         relevant = [body for _, body in memory.search(query)]
         relevant.extend(item for _, item in memory.facts(limit=4))
         facts = "\n".join(f"- {item[:350]}" for item in dict.fromkeys(relevant))[:1000] or "(none yet)"
 
-        if self.allowed_tools == frozenset():
+        if guidance or self.allowed_tools == frozenset():
             return (
                 "You are Chloe. Answer the latest message in the user's language and requested format. "
                 "Use earlier messages as context. No tools are available in this conversation. "
                 "Do not claim to have inspected external resources or performed actions. "
                 f"Today is {today.isoformat()}.\nSaved facts (context only):\n{facts}"
-            )
+            ) + ("\n" + NUDGE_GUIDANCE if guidance else "")
 
         os_name = {
             "Darwin": "macOS",
@@ -476,7 +511,7 @@ class Agent:
         pause |= bool(self.tools.pending_steps)
         if self.tools.pending_steps:
             remaining = ", ".join(step["tool"] for step in self.tools.pending_steps)
-            reply = f"План выполнен частично. Остались шаги: {remaining}.\n{reply}" if not CLAIM.search(reply) else (
+            reply = f"План выполнен частично. Остались шаги: {remaining}.\n{reply}" if not claims_action(reply) else (
                 f"Выполнение плана не подтверждено. Остались шаги: {remaining}."
             )
         if file_ops and (stale := changed_files(self._state)):
@@ -535,14 +570,9 @@ class Agent:
                 win.title if win else ""
             )
 
-        except Exception as e:
-            print(f"[auto] screen_read failed: {e}", flush=True)
+        except Exception:
+            print("[auto] screen_read failed", flush=True)
             return
-
-        print(
-            f"[auto] screen_read -> {str(look)[:3000]}",
-            flush=True,
-        )
 
         messages.append({
             "role": "user",
@@ -596,7 +626,8 @@ class Agent:
             ):
                 raise ValueError("Для инвентаризации нужны инструменты работы с файлами и таблицами.")
             profile = self.profile or (models.resolve(key) if key else None)
-            if self.profile is None and not request:
+            clarify = not resumed and BOT_ID_CHANGE.fullmatch(text.strip())
+            if self.profile is None and not request and not clarify:
                 host = (profile or models.resolve("ollama")).check_settings()
                 if host and not (
                     confirm
@@ -620,6 +651,10 @@ class Agent:
         try:
             execution.emit("turn.started", task_id=number)
             execution.check()
+            if clarify:
+                self.tools.pending_steps = []
+                return self._finish(session, "Что вы хотите изменить — числовой ID бота, его имя, "
+                                    "@username или идентификатор в настройках проекта?", [])
             if resume is not None and (stale := changed_files(state)):
                 memory.finish(number, session, keep=True)
                 return (
@@ -676,6 +711,11 @@ class Agent:
         self.tools.pending_steps = []
 
         source_only = is_source_only(text)
+        guidance = bool(HOW_TO.match(text.strip())) and not (
+            source_only or WEB_URL.search(text) or WEB_SEARCH_REQUEST.search(text)
+            or re.search(r"\b(?:сохрани|запиши|создай|выполни|открой|сделай|проверь|найди|and then)\b",
+                         text, re.IGNORECASE)
+        )
         print(f"[agent] source_only={source_only}", flush=True)
 
         declined = False
@@ -700,7 +740,7 @@ class Agent:
         self.tools.test_file = not request and bool(inventory.TEST_FILE.search(text))
         if request:
             return self._workspace_inventory(request, journal, on_tool)
-        save_memory = bool(SAVE_MEMORY.search(text)) and not re.search(
+        save_memory = not guidance and bool(SAVE_MEMORY.search(text)) and not re.search(
             r"\b(?:не (?:запомни\w*|запоминай\w*|сохрани|добавь|запиши|учти)|"
             r"(?:do not|don't|never) (?:remember|memorize|save)|(?:do|did|can) you (?:still )?remember|"
             r"(?:help me|I|you) remember)\b", text, re.I,
@@ -712,7 +752,7 @@ class Agent:
 
         when_lookup = bool(WHEN_REQUEST.match(text.strip()) and not WEB_URL.search(text))
         current_lookup = bool(
-            (when_lookup or (CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text)))
+            not guidance and (when_lookup or (CURRENT_REQUEST.search(text) and LOOKUP_REQUEST.search(text)))
             and not ACTION_REQUEST.search(text) and not SCREEN_WORDS.search(text) and not OPEN_RE.match(text)
         )
         rate_lookup = current_lookup and bool(EXCHANGE_REQUEST.search(text))
@@ -753,7 +793,7 @@ class Agent:
         if quick is not None:
             return self._finish(session, quick, [])
 
-        wanted_files = requested_files(text)
+        wanted_files = [] if guidance else requested_files(text)
         web_text = WEB_URL.sub("", text)
         web_read_only = bool(
             not wanted_files and len(WEB_URL.findall(text)) == 1
@@ -761,7 +801,7 @@ class Agent:
         )
         spreadsheet_task = bool(SPREADSHEET_FILE.search(text))
         desktop_folder = None
-        if DESKTOP_FOLDER.search(text) and re.search(
+        if not guidance and DESKTOP_FOLDER.search(text) and re.search(
             r"файл|папк|каталог|сохран|созда|прочита|список|содержим|\b(?:files?|folders?|list|save|read|create)\b|\.\w{1,5}\b",
             text, re.I,
         ):
@@ -771,7 +811,7 @@ class Agent:
             current_lookup or web_read_only or ACTION_REQUEST.search(text) or SCREEN_WORDS.search(text)
             or spreadsheet_task or desktop_folder or wanted_files
         )
-        desktop_task = bool(DESKTOP_REQ.search(text)) and not (web_read_only or current_lookup or spreadsheet_task or research)
+        desktop_task = bool(DESKTOP_REQ.search(text)) and not (guidance or web_read_only or current_lookup or spreadsheet_task or research)
         if desktop_task and not SCREEN_WORDS.search(text) and re.search(r"файл|папк|сайт|интернет|https?://|\b(?:file|folder|web)\b", text, re.I):
             desktop_task = False
         # Resolve the requested day once, independently of the UI language and model prompt.
@@ -862,7 +902,10 @@ class Agent:
         prompt_state = None
         # Keep room for observations without reserving half the window for every answer.
         tool_budget = budget_for(context_size, min(answer_budget, context_size // 3) + 100)
-        if current_lookup:
+        if guidance:
+            messages[0]["content"] = self._system(text, set(), guidance=True)
+            available_tools = []
+        elif current_lookup:
             read_tools = {"fetch_url", "web_search"}
             available_tools = [schema for schema in self.schemas if schema["function"]["name"] in read_tools]
             answer_budget = min(answer_budget, 512)
@@ -905,7 +948,7 @@ class Agent:
         file_order = (ordered_file_actions(text) if not resuming and self.tools.groups <= {"files", "tables"}
                       else [])
         can_plan = self.allowed_tools is None or "plan_task" in self.allowed_tools
-        plan_first = can_plan and sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web)
+        plan_first = can_plan and sequential and bool(self.tools.groups) and not (self.tools.require_confirmation or restricted_web or guidance)
         # Batch explicit launch + inspection without waiting for two inference rounds.
         inspection = re.fullmatch(
             r"(?:открой|запусти|open|launch)\s+([^,;]+?)\s+(?:и|and)\s+"
@@ -997,7 +1040,7 @@ class Agent:
                 messages.append({"role": "user", "content": final_instruction})
             next_tool = self.tools.pending_steps[0]["tool"] if self.tools.pending_steps else None
             state = (frozenset(self.tools.groups), self.tools.selected_group, next_tool)
-            if not current_lookup and state != prompt_state:
+            if not (current_lookup or guidance) and state != prompt_state:
                 prompt_state = state
                 messages[0]["content"] = self._system(text, self.tools.groups)
                 if not restricted_web:
@@ -1117,12 +1160,19 @@ class Agent:
                         schema["function"]["name"] == "plan_task" for schema in step_tools
                     )
                     continue
-                error = f"Ошибка модели: {type(e).__name__}: {e}"
-                print(f"[LLM ERROR] {error}", flush=True)
+                error = "Ошибка модели. " + model_error(e, profile)
+                print("[LLM] request failed", flush=True)
                 return self._finish(session, error, file_ops, pause=True)
 
             tool_calls = getattr(msg, "tool_calls", None) or []
             content = (getattr(msg, "content", None) or "").strip()
+            if guidance and (tool_calls or not content or TOOL_MARKUP.search(content)):
+                # Retry in text-only mode even if the provider ignored the empty tool list.
+                if nudges < 2:
+                    nudges += 1
+                    messages.append({"role": "user", "content": NUDGE_GUIDANCE})
+                    continue
+                return self._finish(session, "Модель не дала инструкцию. Действия не выполнялись.", [], failed=True)
             thinking = getattr(msg, "thinking", None)
             if TOOL_MARKUP.search(content):
                 history_msg = {**history_msg, "content": ""}
@@ -1179,10 +1229,7 @@ class Agent:
                         batch_failed = True
                         failed_action = (name, str(error)[:350])
                         invalid_streak += 1
-                        print(
-                            f"[tool] INVALID {name}: {error}",
-                            flush=True,
-                        )
+                        print("[tool] invalid call", flush=True)
 
                         messages.append({
                             "role": "tool",
@@ -1243,11 +1290,6 @@ class Agent:
                             args["url"] = normalize_url(url)
                     extension = name in self.registry
                     fn = None if extension else getattr(self.tools, name, None)
-
-                    print(
-                        f"[tool] {name}" if execution.active() else f"[tool] {name} {str(args)[:200]}",
-                        flush=True,
-                    )
 
                     identity = args
                     if name in FILE_TOOLS | FILE_READS and isinstance(args.get("path"), str):
@@ -1413,7 +1455,7 @@ class Agent:
                                 and (out.startswith("Error:") or not out.split("LINKS ON THIS PAGE", 1)[0].strip())
                             ):
                                 browser_attempts.add(url)
-                                print(f"[tool] browser_open fallback: {url}", flush=True)
+                                print("[tool] browser_open fallback", flush=True)
                                 try:
                                     if on_tool:
                                         on_tool("browser_open", {"url": url})
@@ -1558,11 +1600,8 @@ class Agent:
                                 ranked = sorted(matching_lines, key=matching_lines.get, reverse=True)[:12]
                                 out = "Matching lines from the page:\n" + "\n".join(ranked)[:1600] + "\n\n" + out
 
-                    print(
-                        f"[tool] {name} ok={not failed}" if execution.active()
-                        else f"[tool] -> {out[:3000 if name == 'screen_read' else 500]}",
-                        flush=True,
-                    )
+                    label = name if name in self.tools.parameters else "unknown"
+                    print(f"[tool] {label} ok={not failed}", flush=True)
 
                     if name in FILE_TOOLS and not out.startswith("Skipped:"):
                         operation = classify(out)
@@ -1650,7 +1689,8 @@ class Agent:
                 continue
             if not remembered and re.search(r"^(?:я )?(?:запомнил[аи]?|запомню|I(?:'ve| have)? remembered)\b", content, re.I):
                 return self._finish(session, "Факт не сохранён в долговременной памяти.", file_ops, failed=True)
-            if failed_action and CLAIM.search(content) and failed_action[0] not in FILE_TOOLS:
+            claimed = claims_action(content)
+            if failed_action and claimed and failed_action[0] not in FILE_TOOLS:
                 return self._finish(session, f"Не удалось подтвердить результат {failed_action[0]}: {failed_action[1]}", file_ops, failed=True)
 
             # 2. Source-only mode: require retrieved evidence.
@@ -1706,7 +1746,7 @@ class Agent:
                 )
 
             # 4. Do not claim an action was completed without a tool call.
-            if (self.tools.require_confirmation and nudges < 2 and not final_step
+            if (self.tools.require_confirmation and not guidance and nudges < 2 and not final_step
                     and not any(e["mutation"] and e["ok"] for e in journal.events)
                     and re.search(r"разрешени|подтвер|согласи|разрешите|permission|approval|confirm", content, re.I)):
                 nudges += 1
@@ -1718,19 +1758,18 @@ class Agent:
                 continue
             gave_up = bool(desktop_task and ASKS.search(content))
 
-            claim_text = re.sub(r"\b(?:не|not)\s+\w+", "", content, flags=re.I)
-            unperformed = not called_tool and bool(CLAIM.search(claim_text) or gave_up)
+            unperformed = not called_tool and (claimed or gave_up)
             if unperformed:
                 if nudges < 2:
                     nudges += 1
                     messages.append(history_msg)
                     messages.append({
                         "role": "user",
-                        "content": NUDGE_DESKTOP if gave_up else NUDGE,
+                        "content": NUDGE_GUIDANCE if guidance else NUDGE_DESKTOP if gave_up else NUDGE,
                     })
                     continue
 
-                if gave_up:
+                if gave_up and not claimed:
                     content += (
                         "\n\n⚠️ Агент не попытался выполнить "
                         "запрошенное действие."
@@ -1828,12 +1867,12 @@ class Agent:
                 claims = re.sub(grouping, "", claims.replace("\u200e", ""))
                 visible = re.sub(grouping, "", (visible + "\n" + text).replace("\u200e", ""))
                 numbers = r"\d+(?:[.,]\d+)?"
-                claimed = set(re.findall(numbers, claims.replace(",", ".")))
+                claimed_numbers = set(re.findall(numbers, claims.replace(",", ".")))
                 supported = set(re.findall(numbers, visible.replace(",", ".")))
-                if claimed - supported:
+                if claimed_numbers - supported:
                     return self._finish(session, "Не удалось подтвердить указанные числа по последнему снимку окна.", file_ops, failed=True)
 
-            if called_tool and unmet and CLAIM.search(claim_text) and not failed_action and not self.tools.pending_steps:
+            if called_tool and unmet and claimed and not failed_action and not self.tools.pending_steps:
                 if not final_step and goal_nudges < 1:
                     goal_nudges += 1
                     messages.extend([history_msg, {"role": "user", "content": (
@@ -1867,7 +1906,7 @@ class Agent:
                     })
                     continue
 
-                if CLAIM.search(claim_text):
+                if claimed:
                     content = "" if called_tool else "⚠️ Инструмент не вызывался, действие не выполнено."
                 content += (
                     "\n\n⚠️ Файл не был сохранён: "

@@ -1,5 +1,9 @@
 
+import os
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import dave.tools as tools_module
 from dave.tools import Tools
@@ -61,6 +65,63 @@ def test_append_file_preserves_previous_content(tmp_path, monkeypatch):
 
     assert path.read_text() == "First line\nSecond line\n"
     assert "appended" in result.lower()
+
+
+def test_version_uses_consistent_timestamps_on_windows(monkeypatch):
+    stat = {"st_dev": 1, "st_ino": 2, "st_size": 3, "st_mtime_ns": 4, "st_birthtime_ns": 5}
+    path_info = SimpleNamespace(**stat, st_ctime_ns=5)
+    fd_info = SimpleNamespace(**stat, st_ctime_ns=6)
+    monkeypatch.setattr(tools_module, "os", SimpleNamespace(name="nt"))
+    assert tools_module._version(path_info) == tools_module._version(fd_info)
+    monkeypatch.setattr(tools_module, "os", SimpleNamespace(name="posix"))
+    assert tools_module._version(path_info) != tools_module._version(fd_info)
+
+
+@pytest.mark.parametrize("change", ["replace", "grow", "rewrite"])
+def test_append_rechecks_file_between_validation_and_open(tmp_path, monkeypatch, change):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    path = workspace / "race.txt"
+    path.write_bytes(b"first")
+    original = path.stat()
+    real_open = os.open
+
+    def competing_open(target, flags, *args, **kwargs):
+        if target == path and flags & os.O_APPEND:
+            if change == "replace":
+                other = workspace / "replacement.txt"
+                other.write_bytes(b"other")
+                os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
+                other.replace(path)  # Same length and mtime, different file identity.
+            elif change == "rewrite":
+                path.write_bytes(b"other")
+                os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns - 2_000_000_000))
+            else:
+                with path.open("ab") as stream:
+                    stream.write(b"more")
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", competing_open)
+    with pytest.raises(ValueError, match="изменился"):
+        tools.append_file(path.name, "unexpected")
+    assert path.read_bytes() == (b"firstmore" if change == "grow" else b"other")
+
+
+def test_append_checks_open_descriptor_even_if_path_is_unchanged(tmp_path, monkeypatch):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    target, other = workspace / "file.txt", workspace / "other.txt"
+    target.write_bytes(b"first")
+    other.write_bytes(b"other")
+    original = target.stat()
+    os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
+    real_open = os.open
+
+    def switched_file(path, flags, *args, **kwargs):
+        return real_open(other if path == target else path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", switched_file)
+    with pytest.raises(ValueError, match="изменился"):
+        tools.append_file(target.name, "unexpected")
+    assert target.read_bytes() == b"first" and other.read_bytes() == b"other"
 
 
 def test_append_file_does_not_create_missing_file(tmp_path, monkeypatch):

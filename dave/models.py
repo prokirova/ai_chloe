@@ -49,7 +49,11 @@ class Profile:
             if self.provider == "ollama"
             else config.PROVIDERS[self.provider]["base_url"]
         )
-        endpoint = urlsplit(url if "://" in url else "//" + url)
+        try:
+            endpoint = urlsplit(url if "://" in url else "//" + url)
+            _ = endpoint.port  # Validate the port without including its raw value in errors.
+        except ValueError:
+            raise ValueError("Проверьте адрес и порт провайдера.") from None
         if (
             not endpoint.hostname
             or endpoint.username
@@ -124,6 +128,34 @@ def _resolve(key, available):
     raise ValueError(f"Неизвестный профиль {key}. Список доступен через /models.")
 
 
+def _status(profile):
+    """Only probe an already configured loopback server. Never start inference here."""
+    from . import llm
+
+    try:
+        host = profile.check_settings()
+    except ValueError as exc:
+        return str(exc)
+    if host or profile.kind == "api":
+        return f"{LABELS[profile.kind]} · внешнее подключение не проверялось."
+    if profile.provider != "llama":
+        return "Локальная модель · доступность Ollama не проверялась."
+    if profile.gguf:
+        try:
+            llm.validate_profile(profile)
+        except (ValueError, OSError):
+            return "Локальная модель недоступна. Проверьте файл GGUF и llama-server. Для API введите /api."
+        return "Локальный GGUF · запуск llama.cpp по первому запросу."
+    try:
+        active = llm.validate_profile(profile)
+    except llm.ModelNotFound:
+        return "Сервер llama.cpp доступен, но выбранная модель не загружена. Проверьте профиль или введите /api."
+    except (ValueError, OSError):
+        return "Сервер модели llama.cpp недоступен. Проверьте запуск llama-server и DAVE_LLAMA_URL или введите /api."
+    limit = f" · рабочий ctx={active.ctx}" if active.ctx != profile.ctx else ""
+    return f"Модель доступна на llama.cpp{limit}."
+
+
 def select(session, current, command, argument=""):
     """Use the same switch in standalone chat, projects and server sessions."""
     from . import llm, memory
@@ -141,12 +173,8 @@ def select(session, current, command, argument=""):
         return current, "\n".join(lines)
     if command == "/model" and not argument:
         profile = _resolve(current, available)
-        if profile.provider == "llama" and not profile.gguf and not profile.remote_host:
-            try:
-                profile = llm.validate_profile(profile)
-            except ValueError as exc:
-                return current, f"{profile.provider}/{profile.model} · {exc} Переключиться на API — /api."
-        return current, profile.describe()
+        alias = "" if current == f"{profile.provider}/{profile.model}" else f"{current} · "
+        return current, f"Профиль {alias}{profile.describe()}\n{_status(profile)}"
 
     try:
         previous = _resolve(current, available).kind
@@ -164,7 +192,9 @@ def select(session, current, command, argument=""):
     profile = _resolve(key, available)
     if command in {"/api", "/local"} and profile.kind != command[1:]:
         raise ValueError(f"Этот профиль не подходит для {command}. Выберите профиль через /models.")
-    profile = llm.validate_profile(profile)
+    # A remote provider is only contacted by an explicitly approved turn.
+    if not profile.check_settings():
+        profile = llm.validate_profile(profile)
     choices = [(previous, current)] if previous else []
     choices.append((profile.kind, key))
     memory.model(session, key, choices=choices)

@@ -6,17 +6,53 @@ from dataclasses import replace
 from threading import Lock
 from types import SimpleNamespace
 
+import httpx
 import ollama
 from ollama import ResponseError
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
 
+from .config import LLM_PROVIDER, MODEL, PROVIDERS, THINK
 from .local_server import server
-from .config import LLM_PROVIDER, MODEL, THINK, PROVIDERS
-
+from .models import LOCAL_HOSTS
 
 _client_lock = Lock()
 _client = None
 _client_key = None
+
+
+class ModelError(RuntimeError):
+    """A message prepared for the user, without provider payloads or credentials."""
+
+
+class ModelNotFound(ValueError):
+    """The provider answered but does not serve the selected model."""
+
+
+def model_error(exc, profile=None):
+    """Never put an SDK error, prompt, or provider response into chat history."""
+    if isinstance(exc, ModelError):
+        return str(exc)
+    provider = profile.provider if profile else LLM_PROVIDER
+    name = {"llama": "llama.cpp", "ollama": "Ollama", "zai": "Z.ai"}.get(provider, "модели")
+    if isinstance(exc, (APIStatusError, ResponseError)):
+        status = getattr(exc, "status_code", None)
+        code = f" (HTTP {status})" if type(status) is int and 100 <= status <= 599 else ""
+        return f"Сервер {name} отклонил запрос{code}. Проверьте /model и настройки провайдера."
+    if isinstance(exc, (APIConnectionError, httpx.HTTPError, ConnectionError, TimeoutError)):
+        return f"Сервер {name} недоступен. Проверьте подключение и /model."
+    return f"Не удалось получить ответ от {name}. Проверьте настройки модели и размер запроса."
+
+
+def _http_client(url):
+    # Keep loopback traffic local. Never redirect a request carrying authorization or chat data.
+    return httpx.Client(trust_env=httpx.URL(url).host not in LOCAL_HOSTS, follow_redirects=False)
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +312,7 @@ def _complete_zai(create, request):
                     code = str(error.get("code") or "")
             if code and code not in {"1302", "1305", "429"}:
                 detail = f", код {code}" if code.isdecimal() and len(code) <= 8 else ""
-                raise RuntimeError(f"Z.ai отклонил запрос (HTTP 429{detail}). Проверьте лимиты API.") from exc
+                raise ModelError(f"Z.ai отклонил запрос (HTTP 429{detail}). Проверьте лимиты API.") from exc
 
             wait = delay
             try:
@@ -287,7 +323,7 @@ def _complete_zai(create, request):
             if wait is None or wait > 15:
                 overloaded = code == "1305" or "overloaded" in exc.message.lower()
                 reason = "временно перегружен" if overloaded else "временно ограничивает запросы"
-                raise RuntimeError(f"Z.ai {reason} (HTTP 429). Повтори запрос позже.") from exc
+                raise ModelError(f"Z.ai {reason} (HTTP 429). Повтори запрос позже.") from exc
             print(f"[LLM] Z.ai HTTP 429, retry in {wait:g}s", flush=True)
             time.sleep(wait)
 
@@ -357,16 +393,13 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
                 base_url=spec["base_url"],
                 api_key=spec["api_key"],
                 timeout=180.0,
-                **({"max_retries": 0} if provider == "zai" or (profile and profile.gguf) else {}),
+                max_retries=0,
+                http_client=_http_client(spec["base_url"]),
             )
             _client_key = client_key
         client = _client
 
-    print(
-        f"[LLM] Provider={provider} | Model={spec['model']} "
-        f"| URL={spec['base_url']}",
-        flush=True,
-    )
+    print(f"[LLM] Provider={provider}", flush=True)
 
     out_messages = _openai_messages(messages)
     if spec["normalize_content"]:
@@ -429,7 +462,7 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
         if isinstance(exc, APITimeoutError):
             reason = "Истекло время ожидания ответа."
         code = f" (HTTP {status})" if status else ""
-        raise RuntimeError(f"{provider}/{spec['model']}{code}. {reason} Вернуться к локальной модели — /local.") from None
+        raise ModelError(f"{provider}/{spec['model']}{code}. {reason} Вернуться к локальной модели — /local.") from None
 
     if not response.choices:
         raise ValueError("Провайдер вернул пустой набор ответов.")
@@ -448,12 +481,14 @@ def validate_profile(profile):
     elif profile.provider == "llama":
         spec = PROVIDERS["llama"]
         try:
-            with OpenAI(base_url=spec["base_url"], api_key=spec["api_key"], timeout=5, max_retries=0) as client:
+            with _http_client(spec["base_url"]) as http, OpenAI(
+                base_url=spec["base_url"], api_key=spec["api_key"], timeout=5, max_retries=0, http_client=http,
+            ) as client:
                 available = {item.id: item for item in client.models.list()}
-        except Exception as exc:
-            raise ValueError("Не удалось получить список моделей llama.cpp. Проверьте DAVE_LLAMA_URL.") from exc
+        except (OpenAIError, httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, AttributeError, TypeError):
+            raise ValueError("Сервер модели llama.cpp недоступен. Проверьте DAVE_LLAMA_URL и запуск llama-server.") from None
         if profile.model not in available:
-            raise ValueError(f"Запрошена {profile.model}, сервер предлагает {list(available)}")
+            raise ModelNotFound(f"Модель {profile.model} недоступна. Сервер llama.cpp предлагает {list(available)[:5]}.")
         meta = getattr(available[profile.model], "meta", None)
         limit = meta.get("n_ctx") if isinstance(meta, dict) else None
         if type(limit) is int and 0 < limit < profile.ctx:

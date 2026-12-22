@@ -142,6 +142,17 @@ def test_write_is_executed(env, monkeypatch):
     assert (env.workspace / "a.txt").read_text() == "hi"
 
 
+def test_tool_diagnostics_do_not_print_arguments_or_results(env, monkeypatch, capsys):
+    filename, content = "private-argument.txt", "private-contents"
+    script(monkeypatch, reply(calls=[call("write_file", path=filename, content=content)]),
+           reply(calls=[call("read_file", path=filename)]), reply("Готово."))
+    env.agent.run("Запиши и прочти private-argument.txt", env.session, confirm=lambda q: True)
+    assert (env.workspace / filename).read_text() == content
+    output = capsys.readouterr().out
+    assert "write_file" in output and "read_file" in output
+    assert filename not in output and content not in output
+
+
 def test_declined_write_changes_nothing(env, monkeypatch):
     seen = script(monkeypatch, reply("Даете разрешение?"), reply(calls=[
         call("write_file", path="a.txt", content="hi"),

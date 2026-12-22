@@ -3,20 +3,26 @@ import argparse
 import asyncio
 import queue
 import tempfile
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from telegram.ext import Application, MessageHandler, filters
 
-from . import core
+from . import core, execution
 from .agent import Agent
 from .answers import is_yes
 from .attachments import safe_attachment_path  # noqa: F401  (re-exported)
-from .config import TELEGRAM_ALLOWED_ID, TELEGRAM_TOKEN, TELEGRAM_PROJECT, WHISPER_MODEL, WORKDIR
+from .config import (
+    TELEGRAM_ALLOWED_ID,
+    TELEGRAM_PROJECT,
+    TELEGRAM_TOKEN,
+    WHISPER_MODEL,
+    WORKDIR,
+)
 
 agent = Agent()
 pool = ThreadPoolExecutor(1)  # one worker thread: the browser must stay on a single thread
+speech_pool = ThreadPoolExecutor(1)  # load and reuse one Whisper instance, separate from chat approvals
 pending: dict[int, queue.Queue] = {}
 projects = {}
 remote = None
@@ -48,19 +54,31 @@ def dispatch(text, chat, kind, confirm):
     return core.respond(agent, text, session, confirm, literal=kind != "text")
 
 
+class VoiceError(RuntimeError):
+    """A safe, actionable transcription problem for the Telegram user."""
+
+
 def transcribe(path: str) -> str:
     global _whisper
     if _whisper is None:
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:
-            raise RuntimeError(
-                "Voice transcription is not installed. Run: pip install -r requirements-voice.txt "
-                "(works best on Python 3.12)"
+            raise VoiceError(
+                "Распознавание речи не установлено. Выполните python -m pip install -r requirements-voice.txt "
+                "в окружении бота и перезапустите его."
             ) from exc
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, _ = _whisper.transcribe(path)
-    return " ".join(s.text.strip() for s in segments)
+    try:
+        segments, _ = _whisper.transcribe(path)
+        return " ".join(s.text.strip() for s in segments).strip()
+    except TypeError as exc:
+        if "metadata_errors" not in str(exc):
+            raise
+        raise VoiceError(
+            "Версии PyAV и faster-whisper несовместимы. Выполните python -m pip install -r "
+            "requirements-voice.txt и перезапустите бота."
+        ) from None
 
 
 TEXT_EXT = {".txt", ".md", ".py", ".json", ".csv", ".yaml", ".yml", ".toml", ".js", ".ts", ".html", ".css",
@@ -81,7 +99,7 @@ async def _handle(update, ctx):
     if chat in pending and kind != "text":
         await msg.reply_text("Ответьте на запрос подтверждения текстом.")
         return
-    print(f"[dave] message from {chat}: {kind}", flush=True)
+    print(f"[dave] message type={kind}", flush=True)
 
     voice = msg.voice or msg.audio
     if voice:
@@ -89,8 +107,19 @@ async def _handle(update, ctx):
         with tempfile.TemporaryDirectory(prefix="chloe-voice-") as directory:
             path = str(Path(directory) / "audio.ogg")
             await f.download_to_drive(path)
-            text = await loop.run_in_executor(None, transcribe, path)
-        await msg.reply_text(f"🎤 {text}")
+            try:
+                text = await loop.run_in_executor(speech_pool, execution.queued(transcribe, path, speech=True))
+            except VoiceError as exc:
+                await msg.reply_text(str(exc))
+                return
+            except (OSError, ValueError, RuntimeError, TypeError, EOFError):
+                await msg.reply_text("Не удалось распознать аудио. Проверьте файл и настройки распознавания речи.")
+                return
+        if not text.strip():
+            await msg.reply_text("Не удалось разобрать речь. Попробуйте ещё раз или напишите текстом.")
+            return
+        for i in range(0, len(text), 4000):
+            await msg.reply_text(f"🎤 {text[i:i + 4000]}")
     elif msg.document:
         doc = msg.document
 
@@ -161,7 +190,7 @@ async def _handle(update, ctx):
             pending.pop(chat, None)
         return is_yes(ans)
 
-    reply = await loop.run_in_executor(pool, lambda: dispatch(text, chat, kind, confirm))
+    reply = await loop.run_in_executor(pool, execution.queued(dispatch, text, chat, kind, confirm))
     for i in range(0, len(reply), 4000):
         await msg.reply_text(reply[i:i + 4000])
 
@@ -169,10 +198,11 @@ async def _handle(update, ctx):
 async def handle(update, ctx):
     try:
         await _handle(update, ctx)
-    except Exception as e:  # never fail silently
-        traceback.print_exc()
+    except Exception as exc:
+        # Exceptions from Telegram and HTTP libraries can include tokens, URLs or user data.
+        print(f"[dave] message failed ({type(exc).__name__})", flush=True)
         try:
-            await update.message.reply_text(f"Error: {e}")
+            await update.message.reply_text("Не удалось обработать сообщение. Проверьте подключение и настройки бота.")
         except Exception:
             pass
 
@@ -186,9 +216,8 @@ def main(argv=None):
     if not TELEGRAM_TOKEN or not TELEGRAM_ALLOWED_ID:
         raise SystemExit("Set TELEGRAM_TOKEN and TELEGRAM_ALLOWED_ID in .env first.")
     if args.server:
-        from .platform.client import Client
         from .platform.telegram import TelegramClient
-        remote = TelegramClient(Client(args.port), TELEGRAM_ALLOWED_ID, TELEGRAM_PROJECT)
+        remote = TelegramClient(None, TELEGRAM_ALLOWED_ID, TELEGRAM_PROJECT, port=args.port)
     app = Application.builder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(MessageHandler(filters.TEXT | filters.VOICE | filters.AUDIO | filters.Document.ALL, handle))
     print("Telegram bot running. Ctrl+C to stop.")
@@ -196,7 +225,8 @@ def main(argv=None):
         app.run_polling()
     finally:
         if remote:
-            remote.client.close()
+            if remote.client is not None:
+                remote.client.close()
             remote = None
         for project in projects.values():
             project.close()

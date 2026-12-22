@@ -135,6 +135,36 @@ def test_job_replay(api):
     assert api.get(events).status_code == 404
 
 
+def test_telegram_voice_controls_reach_server_as_chat_text(api, monkeypatch):
+    import httpx
+
+    from dave.platform.client import Client
+    from dave.platform.telegram import TelegramClient
+
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+    prompts = []
+
+    def answer(**kwargs):
+        prompts.append(kwargs["messages"][-1]["content"])
+        return response("Ответ")
+
+    def route(request):
+        reply = api.request(request.method, request.url.path, content=request.content, headers=dict(request.headers))
+        return httpx.Response(reply.status_code, content=reply.content)
+
+    monkeypatch.setattr(agent, "llm_chat", answer)
+    with Client(token=TOKEN, transport=httpx.MockTransport(route)) as client:
+        bot = TelegramClient(client, 73, None)
+        sid = bot.session()
+        controls = ["/api", "/new", "/tool echo", "/cancel 123"]
+        for text in controls:
+            assert bot.dispatch(text, 73, "voice", None) == "Ответ"
+        assert prompts == controls
+        assert bot.session() == sid and api.get(f"/v1/sessions/{sid}").json()["model"] == "ollama"
+        history = api.get(f"/v1/sessions/{sid}/history").json()
+        assert [row["content"] for row in history if row["role"] == "user"] == controls
+
+
 def test_independent_memory_and_history(platform, monkeypatch):
     a, b = [platform.create() for _ in range(2)]
     with memory.isolated(session_key(a)):

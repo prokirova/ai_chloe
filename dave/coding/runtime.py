@@ -438,7 +438,7 @@ class CodingRun:
                 ):
                     selected.append(by_name[name])
             if tools and not selected:
-                raise ValueError("Правила проекта не оставляют места для инструментов. Увеличьте ctx.")
+                raise llm.ModelError("Правила проекта не оставляют места для инструментов. Увеличьте ctx.")
             tools = selected
         fitted = context.fit_context(messages, tools, ctx=ctx, reserve=reserve)
         if not any(m["role"] == "user" and self.goal in m["content"] for m in fitted):
@@ -447,12 +447,12 @@ class CodingRun:
             fixed = [messages[0], {"role": "user", "content": self.goal}]
             space = context.budget_for(ctx, reserve) - context.estimate(fixed, tools) - 100
             if space < 80:
-                raise ValueError("Запрос не помещается целиком. Сократите задание или увеличьте ctx.")
+                raise llm.ModelError("Запрос не помещается целиком. Сократите задание или увеличьте ctx.")
             fixed[1]["content"] = shorten(recent, space * 2) + "\nUser task:\n" + self.goal
             fitted = fixed
         room = context.budget_for(ctx, 0) - context.estimate(fitted, tools) - 100
         if room < 128:
-            raise ValueError("Не помещаются инструкции, контекст и инструменты. Увеличьте ctx профиля.")
+            raise llm.ModelError("Не помещаются инструкции, контекст и инструменты. Увеличьте ctx профиля.")
         self.reads.observe(fitted)
         return execution.predict(llm.chat,
             fitted,
@@ -506,7 +506,7 @@ class CodingRun:
             try:
                 response, history = self._chat(messages, [] if final else tools)
             except Exception as exc:
-                return f"Ошибка модели — {shorten(str(exc), 600)}", False
+                return "Ошибка модели. " + llm.model_error(exc, self.profile), False
             if getattr(response, "truncated", False) and not response.tool_calls:
                 if nudges >= 2 or final:
                     return "Модель исчерпала лимит ответа. Увеличьте predict профиля.", False

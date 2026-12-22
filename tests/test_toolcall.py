@@ -4,7 +4,6 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.agent as agent_mod
 import dave.llm as llm
 import dave.tools as tools_module
 from dave.agent import Agent
@@ -177,7 +176,8 @@ def test_model_server_down_returns_text_not_traceback(env, monkeypatch):
         chat=NS(completions=NS(create=boom))
     ))
     answer = env.run("привет")
-    assert "ConnectionError" in answer
+    assert "llama.cpp недоступен" in answer
+    assert "ConnectionError" not in answer and "refused" not in answer
 
 
 def test_num_predict_default_fits_a_long_document():

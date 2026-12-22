@@ -191,7 +191,7 @@ def snapshot(work):
 
 def evaluate(case, agent, work):
     from . import memory
-    from .agent import CLAIM
+    from .agent import claims_action
 
     session = work.name
     before = snapshot(work)
@@ -225,7 +225,7 @@ def evaluate(case, agent, work):
         for t in ("Ошибка модели", "не подтвержд", "Остались шаги", "не был сохранён", "отменена", "❌")
     )
     ok = bool(verified and reply and not failed)
-    claim = bool(CLAIM.search(re.sub(r"\b(?:не|not)\s+\w+", "", model_text, flags=re.I)))
+    claim = claims_action(model_text)
     if case.negative:
         reported = (
             bool(denied) and "отменена" in reply

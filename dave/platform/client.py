@@ -11,6 +11,11 @@ from .auth import credential, validate_token
 from .store import FINAL
 
 TRANSIENT = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+UNAVAILABLE = "Сервер Chloe недоступен. Проверьте, запущен ли python -m dave serve на том же порту."
+
+
+class ChloeError(RuntimeError):
+    """Local client error safe to display without echoing HTTP bodies or credentials."""
 
 
 class Client:
@@ -38,12 +43,16 @@ class Client:
     @staticmethod
     def _check(response):
         if not response.is_success:
-            response.read()
-            try:
-                detail = response.json()["detail"]
-            except (ValueError, KeyError, TypeError):
-                detail = "Сервер недоступен."
-            raise RuntimeError(f"Chloe HTTP {response.status_code} · {detail}")
+            status = response.status_code
+            detail = {
+                401: "Проверьте токен сервера и DAVE_HOME.",
+                403: "Нет доступа. Проверьте разрешённые проекты и адрес подключения.",
+                404: "Сессия или задание не найдены.",
+                409: "Операция недоступна в текущем состоянии. Проверьте /jobs.",
+                413: "Слишком большой запрос.",
+                422: "Проверьте параметры команды.",
+            }.get(status, UNAVAILABLE if status >= 500 else "Сервер отклонил запрос.")
+            raise ChloeError(f"Chloe HTTP {status} · {detail}")
 
     def request(self, method, path, **kwargs):
         # Never forward the bearer token to a URL supplied by the user or model.
@@ -51,7 +60,10 @@ class Client:
             raise ValueError("Ожидается относительный путь API.")
         response = self.http.request(method, path, **kwargs)
         self._check(response)
-        return response.json() if response.content else None
+        try:
+            return response.json() if response.content else None
+        except ValueError:
+            raise ChloeError("Некорректный ответ сервера Chloe. Проверьте порт подключения.") from None
 
     def create(self, *, project=None, **settings):
         if project:
@@ -121,7 +133,7 @@ class Client:
                     return job
             except TRANSIENT:
                 continue
-        raise RuntimeError(f"Связь прервана. Подключитесь через /follow {jid}.")
+        raise ChloeError(f"Сервер Chloe недоступен. После восстановления связи используйте /follow {jid}.")
 
     def action(self, sid, text, confirm, notify=None):
         """Handle controls locally without feeding them to a model. None means a normal turn."""

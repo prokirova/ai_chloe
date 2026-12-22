@@ -119,7 +119,7 @@ def test_interrupted_build_can_resume_after_restart(project, monkeypatch):
 
 def test_interrupted_build_rejects_external_edits(project, monkeypatch):
     backend(monkeypatch, edit(), ConnectionError("offline"))
-    assert "offline" in project.ask("Исправь app.py")
+    assert "Ollama недоступен" in project.ask("Исправь app.py")
     (project.workspace.root / "app.py").write_text("user edit")
     assert "изменён извне" in project.command("/resume")
     assert project.workspace.read("app.py") == "user edit"
@@ -382,7 +382,7 @@ def test_repeated_search_has_hard_stop(project, monkeypatch):
 def test_delegate_propagates_failure_without_polluting_project_history(project, monkeypatch):
     backend(monkeypatch, RuntimeError("backend unavailable"))
     reply = project.command("/delegate Locate x")
-    assert project.exit_code == 1 and "backend unavailable" in reply
+    assert project.exit_code == 1 and "Ошибка модели" in reply and "backend unavailable" not in reply
     assert not memory.tasks(project.session)
     assert not memory.recent(project.session)
 

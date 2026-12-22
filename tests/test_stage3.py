@@ -106,7 +106,8 @@ def test_crash_during_mutation_is_not_retried(workspace, monkeypatch):
 
 def test_provider_outage_and_resume(workspace, monkeypatch):
     script(monkeypatch, ConnectionError("offline"))
-    assert "offline" in Agent().run("привет", "outage")
+    reply = Agent().run("привет", "outage")
+    assert "Ollama недоступен" in reply and "ConnectionError" not in reply
     script(monkeypatch, answer("Привет"))
     assert Agent().command("/resume", "outage") == "Привет"
     assert not memory.tasks("outage")
