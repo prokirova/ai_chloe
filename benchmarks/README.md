@@ -2,6 +2,8 @@
 
 13 декабря 2026 года. Сравнение на одном компьютере с Windows, 15,86 ГиБ RAM и GeForce RTX 2070 с 8 ГиБ VRAM.
 
+[Набор пользовательских сценариев, замеры и команды Stage 5.5](stage5/README.md) · [Проверки программирования Stage 4](stage4/README.md)
+
 ## Результаты
 
 | Модель | Задач | Простые | Составные | Вызовы | Отказы и ошибки | Ложный успех | Медиана, с | RSS, ГиБ | VRAM системы, ГиБ | Порог |
@@ -62,5 +64,5 @@
 [Команды запуска и методика](../STAGE3.md#benchmark). Для пересчёта таблицы из сохранённых JSON выполните в корне проекта следующую команду.
 
 ```sh
-python -m dave.benchmark --compare benchmarks/OCC-4B.json benchmarks/Ornith-1.5-9B.json benchmarks/NeoHorse-1-9B.json
+python -m chloe.benchmark --compare benchmarks/OCC-4B.json benchmarks/Ornith-1.5-9B.json benchmarks/NeoHorse-1-9B.json
 ```

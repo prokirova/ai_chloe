@@ -1,10 +1,9 @@
 
-from pathlib import Path
 
 import pytest
 
-from dave.answers import is_yes, is_no
-from dave.attachments import safe_attachment_path
+from chloe.answers import is_yes, is_no
+from chloe.attachments import safe_attachment_path
 
 
 @pytest.mark.parametrize(

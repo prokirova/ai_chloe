@@ -8,10 +8,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.llm as llm
-import dave.tools as tools_module
-from dave.agent import Agent
-from dave.tools import Tools
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe.agent import Agent
+from chloe.tools import Tools
 
 
 def call(name, **args):
@@ -106,7 +106,7 @@ def test_search_fetch_table_flow(env, monkeypatch):
     assert "Таблица готова." in answer
     assert list(load_workbook(env.workspace / "rates.xlsx").active.values)[1:] == [("USD", 78.12), ("EUR", 91.05)]
 def test_nested_table_cells_keep_their_rows():
-    from dave.tools import _page_text
+    from chloe.tools import _page_text
 
     assert _page_text(
         "<html><body><table>"
@@ -135,3 +135,86 @@ def test_calendar_orders_upcoming_events_and_ignores_placeholders(monkeypatch):
     assert page.index("Lecture") < page.index("Seminar") < page.index("Past")
     assert "20:30 Europe/Moscow" in page
     assert "23:00" not in page and "Cancelled" not in page
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_interrupted_download_is_not_retrieved_evidence_and_can_be_retried(env, monkeypatch, timeout):
+    from urllib.error import URLError
+
+    def unavailable(*args, **kwargs):
+        if timeout:
+            raise TimeoutError("simulated timeout")
+        raise URLError("offline")
+
+    monkeypatch.setattr(tools_module, "_http_get", unavailable)
+    url = "https://example.org/manual"
+    model = iter([reply(calls=[call("fetch_url", url=url)])] + [reply("Страница недоступна.")] * 8)
+    monkeypatch.setattr(llm, "ollama", NS(chat=lambda **kwargs: next(model)))
+    agent = Agent(allowed_tools={"fetch_url"})
+    result = agent.run(f"Прочитай {url} и назови код документа.", env.session)
+    assert ("fetch_url", False) in agent.trace
+    assert "недоступ" in result.lower() or agent.exit_code
+    assert "✅" not in result
+    serve(monkeypatch, b"<html><body>Reference AB-771</body></html>")
+    assert "AB-771" in agent.tools.fetch_url(url)
+
+
+def test_closed_tab_restarts_a_private_context_and_shutdown_is_idempotent(env, monkeypatch):
+    from playwright import sync_api
+
+    closed = []
+    browser = env.tools.browser
+    browser.page = NS(is_closed=lambda: True)
+    browser.pw = NS(stop=lambda: closed.append("old driver"))
+    browser.ctx = NS(close=lambda: closed.append("old context"))
+    page = NS(is_closed=lambda: False)
+    context = NS(close=lambda: closed.append("context"), pages=[page], route=lambda *args: None)
+    engine = NS(launch_persistent_context=lambda *args, **kwargs: context)
+    driver = NS(stop=lambda: closed.append("driver"), chromium=engine)
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: NS(start=lambda: driver))
+    browser._ensure()
+    browser._ensure()
+    assert browser.page is page and closed == ["old context", "old driver"]
+    browser.close()
+    browser.close()
+    assert closed == ["old context", "old driver", "context", "driver"]
+    assert browser.page is browser.ctx is browser.pw is None
+
+
+def test_long_document_preserves_short_highlighted_code_and_indent(env, monkeypatch):
+    sample = (
+        '<pre><code><span>@</span><span>api</span><span>.</span><span>post</span>'
+        '<span>(</span><span>&quot;/&quot;</span><span>)</span>\n'
+        '<span>def</span> submit():\n    <span>return</span> 1 &lt; 2\n</code></pre>'
+    )
+    text = "<html><body><main>" + sample + "".join(
+        f"<p>Long detailed paragraph of documentation {i}.</p>" for i in range(260)
+    ) + "</main></body></html>"
+    serve(monkeypatch, text.encode())
+    page = env.tools.fetch_url("https://example.org/doc")
+    assert '@api.post("/")\ndef submit():\n    return 1 < 2' in page
+    assert len(page) <= 6500
+
+
+def test_repeated_code_lines_are_preserved_without_navigation():
+    doc = "<html><body><nav>ignore</nav><pre><code>x += 1\nx += 1\nprint(x)</code></pre></body></html>"
+    assert "x += 1\nx += 1\nprint(x)" in tools_module._page_text(doc)
+    assert "ignore" not in tools_module._page_text(doc)
+
+
+def test_matching_short_code_identifiers_reach_model_and_source_link_is_clickable(env, monkeypatch):
+    site = "https://example.org/ops/"
+    serve(monkeypatch, b'<html><body><pre><code>@router.put("/")\ndef create(): pass</code></pre></body></html>')
+    seen = []
+    responses = iter([reply(calls=[call("fetch_url", url=site)]), reply(f'@router.put("/")\n\nИсточник \x60{site}\x60')])
+
+    def respond(**kwargs):
+        seen.append(kwargs["messages"].copy())
+        return next(responses)
+
+    monkeypatch.setattr(llm, "ollama", NS(chat=respond))
+    runner = Agent(allowed_tools={"fetch_url"})
+    answer = runner.run(f"Проверь страницу {site} и назови декоратор метода PUT.", env.session)
+    result = next(msg["content"] for msg in seen[-1] if msg["role"] == "tool")
+    assert "Matching lines" in result and "@router.put" in result
+    assert f"<{site}>" in answer and "@router.put" in answer

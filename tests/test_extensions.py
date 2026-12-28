@@ -7,12 +7,12 @@ import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 
-from dave import agent, llm
-from dave.coding.project import Project
-from dave.coding.runtime import CodingRun
-from dave.models import Profile
-from dave.platform.extensions import load_registry
-from dave.registry import ToolRegistry
+from chloe import agent, llm
+from chloe.coding.project import Project
+from chloe.coding.runtime import CodingRun
+from chloe.models import Profile
+from chloe.platform.extensions import load_registry
+from chloe.registry import ToolRegistry
 from examples.stage5.words import register
 
 
@@ -162,7 +162,7 @@ def test_work_agent_extension(registry, monkeypatch):
 
 def test_cancel_real_stdio_mcp_and_release_worker(tmp_path):
     import psutil
-    from dave.platform.service import Platform
+    from chloe.platform.service import Platform
 
     marker = tmp_path / "started"
     (tmp_path / "server.py").write_text(

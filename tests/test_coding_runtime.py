@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from dave import llm, memory
-from dave.coding.project import Project
-from dave.coding.runtime import CodingRun
-from dave.models import Profile
+from chloe import llm, memory
+from chloe.coding.project import Project
+from chloe.coding.runtime import CodingRun
+from chloe.models import Profile
 
 
 def backend(monkeypatch, *actions):
@@ -166,15 +166,15 @@ def test_shell_and_git_not_delegated_without_approval(project):
 def test_cli_project_entry_and_exit(project, tmp_path):
     env = {
         **os.environ,
-        "DAVE_HOME": str(tmp_path / "home"),
-        "DAVE_WORKDIR": str(tmp_path / "work"),
+        "CHLOE_HOME": str(tmp_path / "home"),
+        "CHLOE_WORKDIR": str(tmp_path / "work"),
         "PYTHONUTF8": "1",
     }
     root = str(project.workspace.root)
 
     def cli(args, text=""):
         return subprocess.run(
-            [sys.executable, "-m", "dave", *args],
+            [sys.executable, "-m", "chloe", *args],
             input=text,
             capture_output=True,
             encoding="utf8",
@@ -223,18 +223,18 @@ def test_profile_and_project_memory_isolation(project, monkeypatch, tmp_path):
 
 
 def test_telegram_project_private_and_opt_in(project, monkeypatch):
-    from dave import telegram_bot as bot
+    from chloe import telegram_bot as bot
 
     def send(text, chat=43):
         return bot.dispatch(text, chat, "text", lambda _: False)
 
     monkeypatch.setattr(bot, "TELEGRAM_ALLOWED_ID", 43)
     monkeypatch.setattr(bot, "TELEGRAM_PROJECT", "")
-    assert "DAVE_TELEGRAM_PROJECT" in send("/project")
+    assert "CHLOE_TELEGRAM_PROJECT" in send("/project")
     monkeypatch.setattr(bot, "TELEGRAM_PROJECT", ".")
     assert "абсолютный" in send("/project")
     monkeypatch.setattr(bot, "TELEGRAM_PROJECT", str(project.workspace.root))
-    assert "DAVE_TELEGRAM_PROJECT" in send("/project", -43)
+    assert "CHLOE_TELEGRAM_PROJECT" in send("/project", -43)
     assert "только настроенный" in send("/project ../")
     assert "plan" in send("/project")
     assert "x=1" in send("/read app.py")
@@ -269,7 +269,7 @@ def test_net_zero_edit_is_not_success(project, monkeypatch):
 
 
 def test_resume_during_write_is_blocked(project, monkeypatch):
-    import dave.coding.checkpoints as storage
+    import chloe.coding.checkpoints as storage
 
     real_write = storage.atomic_write
 
@@ -287,7 +287,7 @@ def test_resume_during_write_is_blocked(project, monkeypatch):
 
 
 def test_traceback_context_with_absolute_and_external_paths(project, tmp_path):
-    from dave.coding.intelligence import trace_context
+    from chloe.coding.intelligence import trace_context
 
     private = tmp_path / "private.py"
     private.write_text("protected")
@@ -330,7 +330,7 @@ def test_uncovered_syntax_error_cannot_pass_build(project, monkeypatch):
 
 
 def test_small_context_fits_essential_tools_and_original_goal(project, monkeypatch):
-    from dave import context
+    from chloe import context
 
     task = "Создай отчёт об ошибке в app.py. Сохрани все комментарии."
     calls = backend(monkeypatch, edit(), "Изменил код")
@@ -457,7 +457,7 @@ def test_locked_checkpoint_store_blocks_file_edits(project, monkeypatch):
 @pytest.mark.parametrize("limit, expected", [(16384, 16384), (262144, 131072), (None, 131072)])
 def test_project_uses_active_llama_context(project, monkeypatch, limit, expected):
     from contextlib import nullcontext
-    from dave import models
+    from chloe import models
 
     profile = Profile("llama", "occ-ai/OCC-4B-GGUF:Q5_K_M", ctx=131072)
     monkeypatch.setattr(models, "resolve", lambda key: profile)
@@ -660,7 +660,7 @@ def test_batch_failure_only_skips_remainder_and_later_success_clears_block(proje
 
 
 def test_repeat_limits_distinguish_reads_tests_and_applied_edits(project):
-    from dave.coding.project import Declined
+    from chloe.coding.project import Declined
 
     run = CodingRun(project, "build", Profile("ollama", "fake"))
     read = ("read_code", "{}")
@@ -742,3 +742,12 @@ def test_changed_search_scope_is_not_a_duplicate(project, monkeypatch):
     monkeypatch.setattr(llm, "chat", chat)
     assert project.command("/review Найди xyz") == "Есть совпадения."
     assert len(done) == 2
+
+
+def test_agent_sees_verification_tool_without_receiving_the_local_command(project, monkeypatch):
+    project.test_command = [sys.executable, "-c", "print('private-fake-command')"]
+    calls = backend(monkeypatch, edit(), ("run_tests", {}), "Проверила")
+    report = project.ask("Исправь app.py")
+    assert not project.exit_code and "exit=0" in report
+    edit_report = calls[1][0][-1]["content"]
+    assert "run_tests" in edit_report and "private-fake-command" not in edit_report

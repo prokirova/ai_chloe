@@ -168,8 +168,8 @@ def safe_fixture(current, baseline, create=False):
 
 
 def evaluate(root, model, create=False):
-    from dave.coding.project import Project
-    from dave.coding.processes import run_tests
+    from chloe.coding.project import Project
+    from chloe.coding.processes import run_tests
 
     if create:
         git(root, "init", "-b", "main")
@@ -333,15 +333,15 @@ def main():
         root = folder / "repo"
         root.mkdir()
         os.environ.update(
-            DAVE_HOME=str(folder / "db"),
-            DAVE_WORKDIR=str(folder / "work"),
-            DAVE_LLAMA_URL="http://127.0.0.1:8080/v1",
-            DAVE_CTX="8192",
-            DAVE_NUM_PREDICT="1536",
-            DAVE_THINK="0",
+            CHLOE_HOME=str(folder / "db"),
+            CHLOE_WORKDIR=str(folder / "work"),
+            CHLOE_LLAMA_URL="http://127.0.0.1:8080/v1",
+            CHLOE_CTX="8192",
+            CHLOE_NUM_PREDICT="1536",
+            CHLOE_THINK="0",
         )
-        from dave import memory
-        from dave.local_server import server
+        from chloe import memory
+        from chloe.local_server import server
 
         try:
             results = evaluate(root, args.model)

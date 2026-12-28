@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import dave.tools as tools_module
-from dave.tools import Tools
+import chloe.tools as tools_module
+from chloe.tools import Tools
 
 
 def make_tools(tmp_path, monkeypatch):
@@ -144,3 +144,110 @@ def test_append_file_respects_confirmation(tmp_path, monkeypatch):
 
     assert path.read_text() == "Original"
     assert "declined" in result.lower()
+
+
+@pytest.mark.parametrize("start,added,expected",[
+    ("A","B","A\nB"), ("A\n","B","A\nB"), ("","B","B"), ("A","\nB","A\nB"),
+])
+def test_explicit_append_on_a_new_line(tmp_path,monkeypatch,start,added,expected):
+    tools,workspace=make_tools(tmp_path,monkeypatch)
+    path=workspace/"schedule.txt"
+    path.write_text(start)
+    tools.append_new_line=True
+    assert tools.append_file(path.name,added).startswith("Text appended")
+    assert path.read_text()==expected
+
+
+def test_tail_handles_long_lines_crlf_and_incomplete_utf8_boundary(tmp_path,monkeypatch):
+    tools,workspace=make_tools(tmp_path,monkeypatch)
+    path=workspace/"log.txt"
+    path.write_bytes(("🙂"*35000+"\r\nКод Я-19\r\n").encode("utf-8"))
+    assert tools.read_file(path.name,tail_lines=1)=="Код Я-19\n"
+    excerpt=tools.read_file(path.name,tail_lines=2)
+    assert len(excerpt)<=8000 and excerpt.endswith("🙂\nКод Я-19\n") and "\ufffd" not in excerpt
+    path.write_bytes(b"\xff\x00\x1b")
+    assert tools.read_file(path.name).startswith("Error:")
+    assert tools.read_file(path.name,tail_lines=1).startswith("Error:")
+
+
+def test_default_data_stays_private_with_a_custom_home(tmp_path,monkeypatch):
+    tools,workspace=make_tools(tmp_path,monkeypatch)
+    private=workspace.parent/".chloe"
+    private.mkdir()
+    (private/"models.json").write_text("fixture")
+    with pytest.raises(PermissionError):
+        tools.read_file(str(private/"models.json"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows file sharing flags")
+def test_exclusive_handle_preserves_the_original_until_it_is_released(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    tools, work = make_tools(tmp_path, monkeypatch)
+    target = work / "занято.txt"
+    target.write_bytes(b"original")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create(str(target), 0x80000000, 0, None, 3, 0, None)
+    assert handle != wintypes.HANDLE(-1).value
+    try:
+        with pytest.raises(PermissionError):
+            tools.write_file(target.name, "replacement")
+    finally:
+        assert close(handle)
+    assert target.read_bytes() == b"original"
+    assert list(work.iterdir()) == [target]
+    assert "overwritten" in tools.write_file(target.name, "replacement")
+    assert target.read_text() == "replacement"
+
+
+def test_copy_stops_if_the_source_changed_during_confirmation(tmp_path, monkeypatch):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    src, dst = workspace / "from.txt", workspace / "to.txt"
+    src.write_bytes(b"old")
+    dst.write_bytes(b"preserve")
+
+    def confirm(_):
+        src.write_bytes(b"replaced by another writer")
+        return True
+
+    tools.confirm = confirm
+    with pytest.raises(ValueError, match="изменился"):
+        tools._copy_text(src, dst)
+    assert dst.read_bytes() == b"preserve"
+    assert src.read_bytes() == b"replaced by another writer"
+
+
+@pytest.mark.parametrize("tail", [b"\x00", b"\xff", b"\xd0"])
+def test_validation_covers_every_byte_of_a_copy(tmp_path, monkeypatch, tail):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    (workspace / "original.txt").write_bytes(b"*" * 70000 + tail)
+    (workspace / "existing.txt").write_bytes(b"previous")
+    with pytest.raises(ValueError):
+        tools._copy_text("original.txt", "existing.txt")
+    assert (workspace / "existing.txt").read_bytes() == b"previous"
+    assert {f.name for f in workspace.iterdir()} == {"original.txt", "existing.txt"}
+
+
+def test_literal_copy_cannot_target_the_input_or_an_outside_file(tmp_path, monkeypatch):
+    tools, workspace = make_tools(tmp_path, monkeypatch)
+    (workspace / "src.md").write_bytes(b"source")
+    assert tools._copy_text("src.md", "./src.md").startswith("Error:")
+    with pytest.raises(PermissionError):
+        tools._copy_text("src.md", tmp_path / "outside.md")
+    assert not (tmp_path / "outside.md").exists()
+    assert (workspace / "src.md").read_bytes() == b"source"

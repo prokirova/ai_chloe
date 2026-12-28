@@ -3,7 +3,7 @@ import threading
 
 import pytest
 
-from dave.tools import Tools, normalize_url
+from chloe.tools import Tools, normalize_url
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -50,7 +50,7 @@ def test_blocked_sites_are_filtered_before_search_or_navigation(monkeypatch):
 
 def test_search_fallback_decodes_and_filters_redirected_results(monkeypatch):
     import ddgs
-    import dave.tools as tools_module
+    import chloe.tools as tools_module
 
     def timeout(**kwargs):
         raise TimeoutError()

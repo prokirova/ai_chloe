@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from benchmarks import clients
-from dave import agent, config, execution, llm, memory, telegram_bot
+from chloe import agent, config, execution, llm, memory, telegram_bot
 
 
 def test_worker_timing_isolated_from_tools_and_prompts(monkeypatch):

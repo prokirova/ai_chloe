@@ -4,9 +4,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.llm as llm
-import dave.tools as tools_module
-from dave.agent import Agent
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe.agent import Agent
 
 
 def tool_resp(name, arguments, finish="stop"):
@@ -150,7 +150,7 @@ def test_three_broken_calls_in_a_row_stop_the_agent(env):
     answer = env.run()
 
     assert len(env.seen) == 3  # stopped early, step limit not exhausted
-    assert "DAVE_NUM_PREDICT" in answer
+    assert "CHLOE_NUM_PREDICT" in answer
     assert not list(env.workspace.iterdir())
 
 
@@ -181,7 +181,7 @@ def test_model_server_down_returns_text_not_traceback(env, monkeypatch):
 
 
 def test_num_predict_default_fits_a_long_document():
-    from dave.config import NUM_PREDICT
+    from chloe.config import NUM_PREDICT
     assert NUM_PREDICT >= 2048
 
 

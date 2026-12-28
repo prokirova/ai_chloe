@@ -1,6 +1,6 @@
-"""Tests for the context-window fitter (overflow protection, DAVE_CTX)."""
+"""Tests for the context-window fitter (overflow protection, CHLOE_CTX)."""
 
-from dave.context import (
+from chloe.context import (
     budget_for,
     estimate,
     fit_context,
@@ -155,3 +155,19 @@ def test_long_task_preserves_request_and_last_observation():
     assert "observation 14" in fitted[-2]["content"]
     calls = [call["id"] for msg in fitted for call in msg.get("tool_calls", [])]
     assert calls == [msg["tool_call_id"] for msg in fitted if msg["role"] == "tool"]
+
+
+def test_old_answer_cannot_be_detached_from_its_question():
+    history = [{"role": "system", "content": "rules"}]
+    for index in range(12):
+        history.extend(
+            [
+                {"role": "user", "content": f"Question {index} " + "q" * 160},
+                {"role": "assistant", "content": f"Answer {index} " + "a" * 180},
+            ]
+        )
+    history.append({"role": "user", "content": "the latest question"})
+    for size in range(800, 1800, 50):
+        result = fit_context(history, ctx=size, reserve=300)
+        assert result[1]["role"] == "user" and result[-1] == history[-1]
+        assert estimate(result) <= budget_for(size, 300)

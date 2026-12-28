@@ -1,10 +1,35 @@
 # Chloe AI 0.6.0 · Agent Platform · Alpha
 
-Ассистент для работы с файлами и кодом на Windows и macOS. Для обычного чата достаточно одного терминала.
+Локальный ассистент для Windows и macOS. В разговоре Chloe представляется как Хлоя. Автор проекта — Кира. Для обычного чата достаточно одного терминала.
+
+## Установка и обновление
+
+Для новой установки с Ollama запустите `.\setup.ps1` в PowerShell на Windows или `bash setup.sh` на macOS из корня проекта. Скрипты используют Python 3.12. При существующем `.env` или заданных `CHLOE_PROVIDER` либо `CHLOE_MODEL` они пропускают установку Ollama и загрузку модели.
+
+Для существующей установки активируйте окружение проекта. Следующие команды регистрируют пакет в этом окружении, чтобы его можно было запускать из другого каталога.
+
+```sh
+python -m pip install -r requirements.txt -r requirements-desktop.txt
+python -m pip install --no-deps --editable .
+python -m pip check
+python -m chloe --version
+python -m chloe
+```
+
+Для llama.cpp укажите `CHLOE_PROVIDER=llama`, `CHLOE_LLAMA_URL=http://127.0.0.1:8080/v1` и точный `CHLOE_LLAMA_MODEL` из `/v1/models`. Для новой конфигурации используйте [.env.example](.env.example). Для браузера нужен `python -m playwright install chromium`, для голосовых сообщений — зависимости из `requirements-voice.txt`. [Подробности загрузки моделей](STAGE3.md).
+
+## Что происходит с данными при обновлении
+
+Закройте предыдущую версию, включая сервер и браузер ассистента. При первом запуске с каталогом по умолчанию Chloe копирует прежнее хранилище в `~/.chloe`. Убедитесь, что на диске есть место для копии хранилища и временного снимка крупнейшей базы в режиме WAL. SQLite переносится через резервное копирование с проверкой целостности, включая подтверждённые изменения в WAL. Исходный каталог сохраняется. Существующий `~/.chloe` имеет приоритет, автоматического объединения нет.
+
+- При ошибке переноса закройте старые процессы, проверьте доступ и свободное место и повторите запуск. Новая база не публикуется до завершения проверки. При несовместимой версии базы сохраните обе копии.
+- Значения `CHLOE_*` имеют приоритет. Совместимость с прежними именами реализована в [migration.py](chloe/migration.py). Личный `.env` не переписывается.
+- `CHLOE_HOME` задаёт отдельное хранилище, `CHLOE_WORKDIR` — рабочую папку. Для новой установки используется `~/ChloeWorkspace`. При обновлении ранее созданная рабочая папка остаётся доступной на месте, если новой ещё нет.
+- `/facts` показывает факты. `/forget <номер>` удаляет выбранный факт. Просьба «забудь информацию об университете» требует однозначного совпадения и подтверждения. Связанные реплики исключаются из контекста и поиска. В архиве диалога исходный текст сохраняется. Для очистки текущей истории используйте `/new`.
 
 ## Чат и выбор модели
 
-В активированном окружении запустите `python -m dave`. Для старта сразу на Z.ai используйте `python -m dave --api`. Укажите `DAVE_ZAI_KEY` в локальном `.env` и перезапустите Chloe после изменения настроек. Ключи в чат вводить не нужно.
+В активированном окружении запустите `python -m chloe`. Для старта сразу на Z.ai используйте `python -m chloe --api`. Укажите `CHLOE_ZAI_KEY` в локальном `.env` и перезапустите Chloe после изменения настроек. Ключи в чат вводить не нужно.
 
 | Команда в чате или проекте | Действие |
 |---|---|
@@ -18,7 +43,7 @@
 
 ## Когда нужен сервер Chloe
 
-Для фоновых заданий и работы через несколько клиентов используйте `serve` и `connect`. Сервер хранит очередь в SQLite. [Сервис](dave/platform/service.py) открывает `platform.sqlite3`, а [хранилище](dave/platform/store.py) создаёт таблицы `jobs` и `events`. [Память диалога](dave/memory.py) использует отдельную базу `memory.db` для сообщений, фактов и точек продолжения.
+Для фоновых заданий и работы через несколько клиентов используйте `serve` и `connect`. Сервер хранит очередь в SQLite. [Сервис](chloe/platform/service.py) открывает `platform.sqlite3`, а [хранилище](chloe/platform/store.py) создаёт таблицы `jobs` и `events`. [Память диалога](chloe/memory.py) использует отдельную базу `memory.db` для сообщений, фактов и точек продолжения.
 
 - [Локальный сервер, сессии, фоновые задания и MCP](STAGE5.md)
 - [Работа с проектами, тестами и откатом](STAGE4.md)
@@ -33,10 +58,10 @@
 
 ```sh
 python -m pip install -r requirements-dev.txt
-python -m dave serve --project .
+python -m chloe serve --project .
 ```
 
-Во втором терминале с тем же окружением и каталогом выполните `python -m dave connect --project .`. Команда `/tree` покажет файлы даже без модели. Для обычного чата используйте `python -m dave connect`. Выбор модели и разрешённых каталогов описан в [Stage 5](STAGE5.md).
+Во втором терминале с тем же окружением и каталогом выполните `python -m chloe connect --project .`. Команда `/tree` покажет файлы даже без модели. Для обычного чата используйте `python -m chloe connect`. Выбор модели и разрешённых каталогов описан в [Stage 5](STAGE5.md).
 
 ## Coding Agent
 
@@ -44,62 +69,40 @@ python -m dave serve --project .
 
 ```sh
 python -m pip install -r requirements-dev.txt
-python -m dave code .
+python -m chloe code .
 ```
 
 Точка обозначает текущий каталог. Можно указать путь к другому репозиторию или в обычном чате выполнить `/project путь`. Сначала откроется Plan. Попробуйте `/plan Изучи устройство проекта и предложи план исправления`, затем `/build Выполни план и прогони тесты`. Для проверки результата используйте `/diff`, для возврата к исходным файлам — `/rollback`. Список команд открывается через `/help`.
 
 Для тестов и терминала выбирайте только доверенные проекты. Дочерние процессы работают с правами пользователя. Подробности приведены в [описании разрешений](STAGE4.md#разрешения).
 
-## Windows
-    .\setup.ps1
-    .\.venv\Scripts\python.exe -m dave
+## Запуск клиентов
 
-## Install (macOS)
-    bash setup.sh
+| Режим | Команда |
+|---|---|
+| Чат на Windows без активации | `.\.venv\Scripts\python.exe -m chloe` |
+| Чат на macOS без активации | `.venv/bin/python -m chloe` |
+| Telegram в активированном окружении | `python -m chloe telegram` |
+| Telegram через сервер | `python -m chloe telegram --server` |
+| Справка | `python -m chloe --help` |
 
-Python 3.12 is used (installed via Homebrew if missing). Voice transcription is optional:
-`pip install -r requirements-voice.txt` (if that fails, everything except voice messages still works).
+Для Telegram задайте в локальной конфигурации `TELEGRAM_TOKEN` и числовой `TELEGRAM_ALLOWED_ID`. Принимаются запросы только разрешённого пользователя. Для работы с кодом заранее задайте абсолютный путь в `CHLOE_TELEGRAM_PROJECT`.
 
-## Run
-    source .venv/bin/activate
-    python -m dave            # terminal chat
-    python -m dave telegram   # Telegram bot (text + voice)
+## Проверки
 
-## Telegram
-1. Message @BotFather, create a bot, copy the token.
-2. Message @userinfobot to get your numeric id.
-3. Put both in `.env` (TELEGRAM_TOKEN, TELEGRAM_ALLOWED_ID). Only that id can use the bot.
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -q --tb=short
+python -m benchmarks.scenarios --help
+```
 
-## Source-only mode
-If you write "use only the official documentation", "don't answer from memory", "use only this page" (and similar),
-Chloe will not answer until a tool has really retrieved text, checks that long quotations exist in that text,
-and otherwise says "Not verified from the source".
+Обычные тесты работают во временных каталогах. Для [проверки с реальной локальной моделью](benchmarks/stage5/README.md) запустите llama.cpp на порту 8080 и укажите точный ID модели. Быстрая проверка доступна через `python -m benchmarks.scenarios --smoke --out .pytest_cache/chloe-smoke.json`. Каждый запуск требует нового имени отчёта либо флага `--resume`.
 
-## Tools the agent has
-Chloe sends the local model a selection of tools for each request. It can use `select_tools`
-to enable files, spreadsheets, web browsing, desktop control, shell commands or memory.
-For dependent actions, `plan_task` records the remaining tools in order. The agent supplies
-arguments when each step runs. A failed check pauses dependent actions
-so the model can inspect the result, retry a read or revise the plan.
+## Действия и ограничения
 
-The agent checks saved data and reads the screen after desktop input. When space runs low,
-it keeps relevant excerpts of earlier messages and condenses completed tool exchanges.
-
-## Tests
-    pip install -r requirements-dev.txt
-    pytest
-Tests run in a throw-away home folder and never touch ~/.dave or your workspace.
-
-## Safety in personal assistant mode
-- Creating files, appending text, and editing Excel cells proceed directly unless you ask for confirmation. Replacing a whole file, shell commands, and risky actions such as clicking "buy/send/submit" ask first.
-- Files are limited to your home folder; ~/.ssh, ~/.aws, keychains etc. are blocked.
-- Overwriting an existing file is labelled OVERWRITE in the confirmation; Telegram attachments get a unique safe name in `inbox/`.
-- The browser uses its own profile in ~/.dave, not your normal Chrome.
-
-## Honest limits
-Local 4B-14B models are much weaker than Claude/Codex: expect mistakes on long multi-step jobs.
-Better results: bigger model (`DAVE_MODEL=qwen3:14b` or `qwen3:32b`), smaller tasks, clear instructions.
-Chats and saved facts live in `~/.dave/memory.db`. Ask Chloe to remember a fact to make it
-available across sessions. `recall` searches saved facts and earlier messages in the current
-session by keyword. `/new` clears the current chat. `/facts` lists saved facts and `/forget <id>` removes one.
+- Для запроса «только из этого источника» Chloe проверяет, что получила текст страницы. Если доказательств недостаточно, агент сообщает об этом.
+- В чате доступны группы инструментов для файлов, таблиц, интернета, рабочего стола, терминала и памяти. Фактический набор зависит от клиента и разрешений. В серверном чате нет интерактивного браузера.
+- При запросе на чтение известного файла или при явном запрете сохранения агент ограничивает запись. Для зависимых действий он может составить план, проверить каждый результат и остановить цепочку при ошибке.
+- В автономном чате создание файла, добавление текста и точечные правки таблиц допустимы без отдельного вопроса при явной просьбе. Запросить подтверждение можно в тексте задачи. Для замены существующего файла целиком, запуска команды или рискованного действия предусмотрено подтверждение. [Правила серверного режима](STAGE5.md) отличаются.
+- Браузер использует собственный профиль в каталоге Chloe. Вложения Telegram получают уникальные имена в `inbox/`. Доступ к приватным каталогам и файлам с несколькими жёсткими ссылками ограничен.
+- Маленькая локальная модель может неверно понять короткое продолжение, перепутать ячейку или пропустить условие в длинном запросе. Проверяйте путь и содержимое в запросе на подтверждение. Для сложной правки кода используйте режим проекта и тесты.

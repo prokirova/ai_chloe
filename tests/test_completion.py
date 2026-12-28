@@ -4,11 +4,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.agent as agent_mod
-import dave.llm as llm
-import dave.tools as tools_module
-from dave.agent import Agent
-from dave.reporting import attempted, requested_files
+import chloe.agent as agent_mod
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe.agent import Agent
+from chloe.reporting import attempted, requested_files
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -27,7 +27,7 @@ def test_requested_files(text, expected):
 
 
 def test_attempted_matches_by_file_name_even_when_declined():
-    assert attempted("event_loop.md", [("declined", "/home/k/DaveWorkspace/event_loop.md")])
+    assert attempted("event_loop.md", [("declined", "/home/k/ChloeWorkspace/event_loop.md")])
     assert attempted("event_loop.md", [("created", "/w/Event_Loop.md")])
     assert not attempted("event_loop.md", [("created", "/w/other.md")])
     assert not attempted("event_loop.md", [])

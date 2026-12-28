@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from dave import agent, config, llm, memory
-from dave.platform.api import create_app
-from dave.platform.auth import credential
-from dave.platform.engine import session_key
-from dave.platform.service import Platform
-from dave.platform.store import Conflict, Missing, Store
-from dave.registry import ToolRegistry
+from chloe import agent, config, llm, memory
+from chloe.platform.api import create_app
+from chloe.platform.auth import credential
+from chloe.platform.engine import session_key
+from chloe.platform.service import Platform
+from chloe.platform.store import Conflict, Missing, Store
+from chloe.registry import ToolRegistry
 
 TOKEN = "a" * 40
 
@@ -70,14 +70,14 @@ def api(repo):
 
 def test_token(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "HOME", tmp_path)
-    monkeypatch.delenv("DAVE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CHLOE_API_TOKEN", raising=False)
     assert credential(create=True) == credential() == credential(create=True)
     if os.name != "nt":
         path = tmp_path / "platform.token"
         path.chmod(0o644)
         with pytest.raises(PermissionError):
             credential()
-    monkeypatch.setenv("DAVE_API_TOKEN", "short")
+    monkeypatch.setenv("CHLOE_API_TOKEN", "short")
     with pytest.raises(ValueError):
         credential()
 
@@ -138,8 +138,8 @@ def test_job_replay(api):
 def test_telegram_voice_controls_reach_server_as_chat_text(api, monkeypatch):
     import httpx
 
-    from dave.platform.client import Client
-    from dave.platform.telegram import TelegramClient
+    from chloe.platform.client import Client
+    from chloe.platform.telegram import TelegramClient
 
     monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
     prompts = []
@@ -371,7 +371,7 @@ def test_no_success_for_unperformed_action(platform, monkeypatch):
 
 
 def test_approval_cannot_overwrite_newer_version(platform, monkeypatch, tmp_path):
-    from dave import tools
+    from chloe import tools
 
     monkeypatch.setattr(tools, "WORKDIR", tmp_path.resolve())
     path = tmp_path / "shared.txt"
@@ -460,7 +460,7 @@ def test_duplicate_read_does_not_report_extra_execution(platform, repo, monkeypa
     "operation", ["write_cell", "fill_formula", "set_formula", "write_table", "append_file"]
 )
 def test_changed_target_during_confirmation(tmp_path, monkeypatch, operation):
-    from dave import tools
+    from chloe import tools
     from openpyxl import Workbook
 
     monkeypatch.setattr(tools, "WORKDIR", tmp_path.resolve())
@@ -582,9 +582,9 @@ def test_recover_after_abrupt_worker_exit(tmp_path, monkeypatch):
 import json, os, sys, threading
 from pathlib import Path
 from types import SimpleNamespace as NS
-from dave import agent, llm
-from dave.platform.service import Platform
-from dave.registry import ToolRegistry
+from chloe import agent, llm
+from chloe.platform.service import Platform
+from chloe.registry import ToolRegistry
 
 root = Path(sys.argv[1])
 def crash(args):
@@ -620,9 +620,9 @@ raise AssertionError("handler did not run")
         check=True,
         env=dict(
             os.environ,
-            DAVE_HOME=str(memory.HOME),
-            DAVE_WORKDIR=str(tmp_path / "work"),
-            DAVE_PROVIDER="ollama",
+            CHLOE_HOME=str(memory.HOME),
+            CHLOE_WORKDIR=str(tmp_path / "work"),
+            CHLOE_PROVIDER="ollama",
             OLLAMA_HOST="http://127.0.0.1:11434",
         ),
     )
@@ -763,7 +763,7 @@ def test_model_selection_by_id_via_rest(api):
 
 
 def test_pause_inventory_preserves_local_processing(platform, tmp_path, monkeypatch):
-    from dave import tools
+    from chloe import tools
 
     work = tmp_path / "inventory"
     work.mkdir()
@@ -788,3 +788,23 @@ def test_pause_inventory_preserves_local_processing(platform, tmp_path, monkeypa
     assert (work / "files.xlsx").is_file()
     events, _ = platform.events(jid=job["id"])
     assert not any(e["type"].startswith("model.") for e in events)
+
+
+def test_inference_deadline_is_distinct_from_poll_interval(platform):
+    def fail():
+        raise TimeoutError("fixture timed out")
+    with pytest.raises(TimeoutError,match="fixture timed out"):
+        platform._predict(fail,threading.Event())
+    assert platform._predict(lambda:42,threading.Event())==42
+
+
+def test_cancelled_inference_discards_late_value_and_releases_slot(platform):
+    from chloe import execution
+
+    stop = threading.Event()
+    def finish_after_stop():
+        stop.set()
+        return "late"
+    with pytest.raises(execution.Stopped):
+        platform._predict(finish_after_stop,stop)
+    assert platform._predict(lambda:"fresh",threading.Event())=="fresh"

@@ -5,12 +5,12 @@ import time
 
 import pytest
 
-from dave.coding import checkpoints, intelligence
-from dave.coding.checkpoints import Checkpoints
-from dave.coding.edits import Change, parse_patch, replacement
-from dave.coding.git import Git
-from dave.coding.processes import Terminals, detect_tests, run_tests
-from dave.coding.workspace import Workspace
+from chloe.coding import checkpoints, intelligence
+from chloe.coding.checkpoints import Checkpoints
+from chloe.coding.edits import Change, parse_patch, replacement
+from chloe.coding.git import Git
+from chloe.coding.processes import Terminals, detect_tests, run_tests
+from chloe.coding.workspace import Workspace
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def test_search_rg_and_fallback(ws, monkeypatch):
     (ws.root / "a.txt").write_text("1\nПривет", encoding="utf8")
     (ws.root / ".env").write_text("Привет", encoding="utf8")
     assert ws.search("привет") == "a.txt:2:Привет"
-    monkeypatch.setattr("dave.coding.workspace.shutil.which", lambda _: None)
+    monkeypatch.setattr("chloe.coding.workspace.shutil.which", lambda _: None)
     assert ws.search("привет") == "a.txt:2:Привет"
 
 
@@ -374,6 +374,6 @@ def test_native_node_tests_without_npm(ws, monkeypatch):
     ],
 )
 def test_pytest_exit_zero_does_not_guarantee_a_pass(output, ok):
-    from dave.coding.processes import TestResult
+    from chloe.coding.processes import TestResult
 
     assert TestResult(["pytest.exe"], 0, output, 1).ok is ok

@@ -6,12 +6,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.agent as agent_mod
-import dave.llm as llm
-import dave.tools as tools_module
-from dave import config
-from dave.agent import Agent, GROUND_NUDGE, NOT_VERIFIED
-from dave.grounding import is_source_only, unverified_quotes, usable_evidence
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe import config
+from chloe.agent import Agent, GROUND_NUDGE, NOT_VERIFIED
+from chloe.grounding import is_source_only, unverified_quotes, usable_evidence
 
 DOC = (
     "asyncio — Asynchronous I/O. asyncio is a library to write concurrent code using the async/await syntax. "
@@ -130,6 +129,39 @@ def test_model_that_never_fetches_gets_a_refusal_not_a_guess(env):
 
     assert answer == NOT_VERIFIED
     assert "библиотека" not in answer
+
+
+def test_failed_page_has_one_retry_and_does_not_block_another_source(env):
+    primary = "https://docs.python.org/3/library/asyncio.html"
+    other = "https://docs.python.org/3/library/asyncio-task.html"
+    attempts = []
+
+    def fetch(url, **kw):
+        attempts.append(url)
+        if url.startswith(primary):
+            raise OSError("test connection failed")
+        return DOC
+
+    env.agent.tools.fetch_url = fetch
+    env.agent.tools.browser_open = lambda url: "Error: no browser available"
+    answer = "asyncio is a library to write concurrent code."
+    script(
+        env,
+        reply("", [call("fetch_url", url=primary)]),
+        reply("", [call("fetch_url", url=primary + "#section")]),
+        reply("", [call("fetch_url", url=primary + "#other")]),
+        reply("", [call("fetch_url", url=other)]),
+        reply(answer),
+    )
+    assert answer in env.agent.run(ASK, env.session)
+    assert attempts == [primary, primary + "#section", other]
+    assert any("failed twice" in str(m.get("content")) for m in env.history[-1] if isinstance(m, dict))
+
+    # A new user request is independent and can use the recovered source.
+    env.agent.tools.fetch_url = lambda url, **kw: attempts.append(url) or DOC
+    script(env, reply("", [call("fetch_url", url=primary)]), reply(answer))
+    assert answer in env.agent.run(ASK, env.session)
+    assert attempts[-1] == primary
 
 
 def test_failed_fetch_means_no_factual_answer(env):

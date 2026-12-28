@@ -1,9 +1,9 @@
 """The scenario from the roadmap: create event_loop.md, read it back, verify the content."""
 from pathlib import Path
 
-import dave.tools as tools_module
-from dave.reporting import classify
-from dave.tools import Tools
+import chloe.tools as tools_module
+from chloe.reporting import classify
+from chloe.tools import Tools
 
 CONTENT = "# Event loop\n\nThe event loop runs asynchronous tasks and callbacks.\n"
 

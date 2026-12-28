@@ -9,10 +9,10 @@ from types import SimpleNamespace as NS
 import httpx
 import pytest
 
-from dave import config, core, llm, memory
-from dave.agent import Agent
-from dave.coding.project import Project
-from dave.platform.client import Client
+from chloe import config, core, llm, memory
+from chloe.agent import Agent
+from chloe.coding.project import Project
+from chloe.platform.client import Client
 
 
 @pytest.fixture
@@ -113,8 +113,8 @@ def test_switch_rejects_misconfiguration_without_losing_model(provider, monkeypa
         assert "не подходит" in project.command("/local zai")
         assert "не подходит" in project.command("/api ollama")
         monkeypatch.setitem(config.PROVIDERS["zai"], "api_key", "")
-        assert "DAVE_ZAI_KEY" in project.command("/api")
-        assert "DAVE_ZAI_KEY" in agent.command("/api", "bad-key")
+        assert "CHLOE_ZAI_KEY" in project.command("/api")
+        assert "CHLOE_ZAI_KEY" in agent.command("/api", "bad-key")
         assert project.model == "ollama/tiny" and memory.model(session) is None
         assert agent.exit_code == 1 and memory.model("bad-key") is None
         assert not provider
@@ -163,20 +163,20 @@ def test_local_only_switch_cannot_select_external_host(provider, monkeypatch):
 def test_cli_switch_on_startup_without_inference(tmp_path):
     env = dict(
         os.environ,
-        DAVE_HOME=str(tmp_path / "home"),
-        DAVE_WORKDIR=str(tmp_path / "work"),
-        DAVE_PROVIDER="ollama",
-        DAVE_ZAI_KEY="test",
-        DAVE_ZAI_URL="https://provider.invalid/v1",
+        CHLOE_HOME=str(tmp_path / "home"),
+        CHLOE_WORKDIR=str(tmp_path / "work"),
+        CHLOE_PROVIDER="ollama",
+        CHLOE_ZAI_KEY="test",
+        CHLOE_ZAI_URL="https://provider.invalid/v1",
         OLLAMA_HOST="http://127.0.0.1:11434",
     )
 
     def run(*args):
         return subprocess.run(
-            [sys.executable, "-m", "dave", *args],
+            [sys.executable, "-m", "chloe", *args],
             env=env,
             input="/quit\n",
-            encoding="utf-8",  # dave.cli always writes UTF-8 to a pipe, including on Windows.
+            encoding="utf-8",  # chloe.cli always writes UTF-8 to a pipe, including on Windows.
             capture_output=True,
             check=True,
             timeout=20,
@@ -190,15 +190,15 @@ def test_cli_switch_on_startup_without_inference(tmp_path):
 
 def test_missing_platform_token_explains_standalone_mode(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "HOME", tmp_path)
-    monkeypatch.delenv("DAVE_API_TOKEN", raising=False)
-    with pytest.raises(ValueError, match="python -m dave --api.*python -m dave serve"):
+    monkeypatch.delenv("CHLOE_API_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="python -m chloe --api.*python -m chloe serve"):
         Client()
     assert not (tmp_path / "platform.token").exists()
 
 
 def test_switch_back_from_api_uses_active_llama_limit(provider, monkeypatch, tmp_path):
     from contextlib import nullcontext
-    from dave import agent
+    from chloe import agent
 
     monkeypatch.setitem(config.PROVIDERS["llama"], "base_url", "http://127.0.0.1:8080/v1")
     (tmp_path / "home").mkdir()

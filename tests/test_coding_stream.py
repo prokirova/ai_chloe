@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from dave.llm import _local_stream
+from chloe.llm import _local_stream
 
 
 def chunk(*calls, text="", finish=None):

@@ -2,12 +2,15 @@ import builtins
 
 import pytest
 
-import dave.cli as cli
+import chloe.cli as cli
 
 
 class FakeAgent:
     def __init__(self):
         self.requests = []
+
+    def close(self):
+        self.closed = True
 
     def run(self, text, session, confirm):
         self.requests.append(text)
@@ -20,6 +23,7 @@ def run_cli(monkeypatch, lines):
     it = iter(lines)
     monkeypatch.setattr(builtins, "input", lambda prompt="": next(it))
     cli.main()
+    assert agent.closed
     return agent.requests
 
 

@@ -11,8 +11,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dave.platform.client import Client
-from dave.platform.telegram import TelegramClient
+from chloe.platform.client import Client
+from chloe.platform.telegram import TelegramClient
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = os.getenv("CHLOE_TEST_LLAMA")
@@ -26,18 +26,18 @@ def server(tmp_path_factory):
     (project / "app.py").write_text("CODE = 92746\n", encoding="utf-8")
     env = dict(
         os.environ,
-        DAVE_HOME=str(base / "home"),
-        DAVE_WORKDIR=str(base / "work"),
-        DAVE_API_TOKEN=os.urandom(24).hex(),
-        DAVE_LLAMA_MODEL=MODEL or "test",
-        DAVE_LLAMA_URL="http://127.0.0.1:8080/v1",
-        DAVE_THINK="0",
-        DAVE_PROVIDER="llama",
+        CHLOE_HOME=str(base / "home"),
+        CHLOE_WORKDIR=str(base / "work"),
+        CHLOE_API_TOKEN=os.urandom(24).hex(),
+        CHLOE_LLAMA_MODEL=MODEL or "test",
+        CHLOE_LLAMA_URL="http://127.0.0.1:8080/v1",
+        CHLOE_THINK="0",
+        CHLOE_PROVIDER="llama",
     )
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    args = [sys.executable, "-m", "dave"]
+    args = [sys.executable, "-m", "chloe"]
     process = subprocess.Popen(
         [
             *args,
@@ -53,7 +53,7 @@ def server(tmp_path_factory):
         cwd=ROOT,
     )
     try:
-        with Client(port, env["DAVE_API_TOKEN"]) as client:
+        with Client(port, env["CHLOE_API_TOKEN"]) as client:
             for _ in range(300):
                 assert process.poll() is None
                 try:

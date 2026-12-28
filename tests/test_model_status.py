@@ -3,10 +3,10 @@
 import httpx
 import pytest
 
-from dave import config, llm, memory, telegram_bot
-from dave.agent import Agent
-from dave.platform.client import Client
-from dave.platform.telegram import TelegramClient
+from chloe import config, llm, memory, telegram_bot
+from chloe.agent import Agent
+from chloe.platform.client import Client
+from chloe.platform.telegram import TelegramClient
 
 TOKEN = "private-test-value" * 2
 
@@ -109,7 +109,7 @@ def test_invalid_provider_url_never_echoes_credentials(local, monkeypatch):
 
 
 def test_error_during_generation_is_a_provider_failure(local, monkeypatch, capsys):
-    from dave import agent
+    from chloe import agent
 
     def disconnect(**kwargs):
         raise httpx.ReadError(TOKEN)
@@ -143,8 +143,8 @@ def test_server_error_does_not_guess_a_local_model(failure, local):
 def test_server_profile_survives_loss_of_chloe_and_model(local, tmp_path):
     from fastapi.testclient import TestClient
 
-    from dave.platform.api import create_app
-    from dave.platform.engine import session_key
+    from chloe.platform.api import create_app
+    from chloe.platform.engine import session_key
 
     requests, online = local
     disconnected = False
@@ -203,7 +203,7 @@ def test_lost_event_stream_offers_follow_without_replaying_job(local):
 
 
 def test_first_connection_retries_after_server_creates_token(monkeypatch, local):
-    from dave.platform import telegram
+    from chloe.platform import telegram
 
     def route(request):
         if request.url.path.endswith("/sessions"):
@@ -211,7 +211,7 @@ def test_first_connection_retries_after_server_creates_token(monkeypatch, local)
         assert request.url.path.endswith("/jobs")
         return httpx.Response(200, json=[])
 
-    monkeypatch.delenv("DAVE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CHLOE_API_TOKEN", raising=False)
     monkeypatch.setattr(telegram, "Client", lambda port: Client(port, transport=httpx.MockTransport(route)))
     bot = TelegramClient(None, 45, None, port=8844)
     assert "Chloe недоступен" in bot.dispatch("/model", 45, "text", None)

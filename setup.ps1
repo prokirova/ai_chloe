@@ -1,8 +1,8 @@
 # One-time setup for Windows. Usage: .\setup.ps1
-# If PowerShell blocks the script, run once:
-#   Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 $ErrorActionPreference = "Stop"
-Set-Location -Path $PSScriptRoot
+Set-Location -LiteralPath $PSScriptRoot
+$firstOllamaInstall = -not (Test-Path -LiteralPath ".env") -and
+    -not $env:CHLOE_PROVIDER -and -not $env:CHLOE_MODEL
 
 function Test-Command($name) {
     return [bool](Get-Command $name -ErrorAction SilentlyContinue)
@@ -15,7 +15,7 @@ if (-not (Test-Command winget)) {
 }
 
 # --- Install Ollama ---
-if (-not (Test-Command ollama)) {
+if ($firstOllamaInstall -and -not (Test-Command ollama)) {
     Write-Host "Installing Ollama..."
     winget install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements
     # Refresh PATH for this session
@@ -58,12 +58,19 @@ $python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 & $python -m pip install -U pip
 & $python -m pip install -r requirements-dev.txt -r requirements-desktop.txt
 if ($LASTEXITCODE -ne 0) { throw "Installation of required packages failed." }
+& $python -m pip install --no-deps --editable .
+if ($LASTEXITCODE -ne 0) { throw "Chloe package installation failed." }
 & $python -m playwright install chromium
 if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed." }
 & $python -m pip install -r requirements-voice.txt
 if ($LASTEXITCODE -ne 0) { Write-Warning "Optional voice transcription is unavailable." }
 
-# --- Detect RAM and choose model ---
+if (-not $firstOllamaInstall) {
+    Write-Host "Chloe installed. Existing model settings preserved. Start with .\.venv\Scripts\python.exe -m chloe"
+    return
+}
+
+# --- Detect RAM and choose model for a new installation ---
 $RAM_GB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 if     ($RAM_GB -ge 24) { $MODEL = "qwen3:14b" }
 elseif ($RAM_GB -ge 16) { $MODEL = "qwen3:8b"  }
@@ -85,10 +92,10 @@ if (-not (Get-Process ollama -ErrorAction SilentlyContinue)) {
 if ($LASTEXITCODE -ne 0) { throw "Ollama could not download the model." }
 if (-not (Test-Path ".env")) {
     $template = Get-Content -Raw -Encoding UTF8 ".env.example"
-    $content = $template -replace '(?m)^DAVE_MODEL=[^\r\n]*', "DAVE_MODEL=$MODEL"
+    $content = $template -replace '(?m)^CHLOE_MODEL=[^\r\n]*', "CHLOE_MODEL=$MODEL"
     [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot ".env"), $content, [System.Text.UTF8Encoding]::new($false))
 }
 
 Write-Host ""
-Write-Host "Done. Start chatting with:  .\.venv\Scripts\Activate.ps1 ; python -m dave"
-Write-Host "Open a project with .\.venv\Scripts\python.exe -m dave code ."
+Write-Host "Done. Start chatting with:  .\.venv\Scripts\Activate.ps1 ; python -m chloe"
+Write-Host "Open a project with .\.venv\Scripts\python.exe -m chloe code ."

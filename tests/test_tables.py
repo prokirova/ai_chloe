@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-import dave.tools as tools_module
-from dave.reporting import FILE_TOOLS, classify, compose
-from dave.tools import SCHEMAS, Tools
+import chloe.tools as tools_module
+from chloe.reporting import FILE_TOOLS, classify, compose
+from chloe.tools import SCHEMAS, Tools
 
 
 @pytest.fixture
@@ -141,3 +141,51 @@ def test_workspace_prefix_and_formulas(env):
     book = load_workbook(ws / "products.xlsx")
     assert all(c.font.bold for c in book.active[1])
     book.close()
+
+
+def test_named_sheets_and_missing_sheet_leave_all_data_untouched(env):
+    from openpyxl import Workbook
+
+    tools, work = env
+    path = work / "book.xlsx"
+    wb = Workbook()
+    wb.active.title = "North"
+    wb.active["A1"] = "label"
+    wb.active["A2"] = "first"
+    dest = wb.create_sheet("South")
+    dest["A1"] = "label"
+    dest["A2"] = "second"
+    wb.save(path)
+    wb.close()
+    original = path.read_bytes()
+    assert json.loads(tools.read_table(path.name, sheet="South"))["rows"] == [["second"]]
+    for method, args in [
+        (tools.read_table, ()),
+        (tools.read_formulas, ()),
+        (tools.write_cell, ("A2", 5)),
+        (tools.set_formula, ("A2", "=2+2")),
+        (tools.fill_formula, ("A2", "A2:A3")),
+    ]:
+        result = method(path.name, *args, sheet="Unknown")
+        assert result.startswith("Error: sheet not found:") and "North, South" in result
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("extension", ["xlsx", "docx", "pdf"])
+def test_text_writes_never_replace_a_binary_document(env, extension):
+    tools, workspace = env
+    path = workspace / f"report.{extension}"
+    original = b"synthetic\x00document"
+    path.write_bytes(original)
+    for operation in (tools.write_file, tools.append_file):
+        assert operation(path.name, "plain text").startswith("Error:")
+        assert path.read_bytes() == original
+
+
+def test_missing_workbook_dependency_does_not_leave_an_empty_file(env, monkeypatch):
+    import sys
+
+    tools, workspace = env
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    assert "openpyxl is not installed" in tools.write_table("untouched.xlsx", COLS, ROWS)
+    assert not (workspace / "untouched.xlsx").exists()

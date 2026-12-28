@@ -3,13 +3,12 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.agent as agent_mod
-import dave.llm as llm
-import dave.tools as tools_module
-from dave import memory
-from dave.agent import Agent
-from dave.reporting import classify, compose
-from dave.tools import Tools
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe import memory
+from chloe.agent import Agent
+from chloe.reporting import classify, compose
+from chloe.tools import Tools
 
 
 @pytest.fixture
@@ -181,3 +180,12 @@ def test_step_limit_still_reports_real_writes(env):
 
     assert "лимит шагов" in answer
     assert "✅" in answer
+
+
+def test_verified_report_already_contains_a_bare_write_acknowledgement():
+    from chloe.reporting import compose
+
+    ops = [("created", "test.txt")]
+    assert compose("Сохранил.", ops) == compose("", ops)
+    assert "Я сохранила два раздела." in compose("Я сохранила два раздела.", ops)
+    assert compose("Он сохранил файл.", []) == "Он сохранил файл."

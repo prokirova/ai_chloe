@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dave import benchmark, tools
+from chloe import benchmark, tools
 
 
 def options(tmp_path):
@@ -22,7 +22,7 @@ def options(tmp_path):
 
 
 def test_benchmark_continues_after_interruption(tmp_path, monkeypatch):
-    from dave import system
+    from chloe import system
 
     args = options(tmp_path)
     original = tools.WORKDIR
@@ -66,7 +66,7 @@ def test_benchmark_continues_after_interruption(tmp_path, monkeypatch):
     benchmark.save_report(args.out, report)
     assert "100.00%" in benchmark.compare([args.out])
     # Re-publishing the final checkpoint should also work offline.
-    monkeypatch.setattr("dave.llm.validate_profile", lambda _: pytest.fail("model was contacted"))
+    monkeypatch.setattr("chloe.llm.validate_profile", lambda _: pytest.fail("model was contacted"))
     assert benchmark.run(args, tmp_path)["summary"] == report["summary"]
     assert len(completed) == 12
 
@@ -137,7 +137,7 @@ def test_failed_publish_preserves_previous_checkpoint(tmp_path, monkeypatch):
 
 
 def test_custom_profile_survives_benchmark_isolation(tmp_path, monkeypatch):
-    from dave import config, system
+    from chloe import config, system
 
     profile_file = tmp_path / "models.json"
     profile_file.write_text('{"custom":{"provider":"ollama","model":"my-model","ctx":4096}}')

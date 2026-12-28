@@ -30,7 +30,7 @@ def summary(rows):
 
 async def telegram(text):
     """Include the real single-worker queue and message handler, without Telegram network I/O."""
-    from dave import telegram_bot as bot
+    from chloe import telegram_bot as bot
 
     replies = []
 
@@ -44,10 +44,10 @@ async def telegram(text):
 
 
 async def compare(root, runs, voice=None):
-    from dave import core, execution, memory
-    from dave import telegram_bot as bot
-    from dave.agent import Agent
-    from dave.coding.project import Project
+    from chloe import core, execution, memory
+    from chloe import telegram_bot as bot
+    from chloe.agent import Agent
+    from chloe.coding.project import Project
 
     # Keep the default chat's initial schemas. Even unsolicited calls cannot access
     # files, the desktop, the network, or a shell during this arithmetic prompt.
@@ -117,27 +117,27 @@ def main():
         root.mkdir()
         (root / "app.py").write_text("CODE = 92746\n", encoding="utf-8")
         os.environ.update(
-            DAVE_HOME=str(base / "db"),
-            DAVE_WORKDIR=str(base / "work"),
-            DAVE_PROVIDER="llama",
-            DAVE_LLAMA_URL=f"http://127.0.0.1:{args.port}/v1",
-            DAVE_LLAMA_MODEL=args.model,
-            DAVE_CTX="8192",
-            DAVE_THINK="0",
-            DAVE_NUM_PREDICT="256",
+            CHLOE_HOME=str(base / "db"),
+            CHLOE_WORKDIR=str(base / "work"),
+            CHLOE_PROVIDER="llama",
+            CHLOE_LLAMA_URL=f"http://127.0.0.1:{args.port}/v1",
+            CHLOE_LLAMA_MODEL=args.model,
+            CHLOE_CTX="8192",
+            CHLOE_THINK="0",
+            CHLOE_NUM_PREDICT="256",
             TELEGRAM_ALLOWED_ID=str(OWNER),
             TELEGRAM_TOKEN="",
-            DAVE_TELEGRAM_PROJECT=str(root),
+            CHLOE_TELEGRAM_PROJECT=str(root),
             HF_HUB_OFFLINE="1",
             HF_HUB_DISABLE_TELEMETRY="1",
         )
-        from dave import config
+        from chloe import config
 
         # A caller importing this entry point after starting Chloe may have a live database.
         if config.HOME != base / "db" or config.WORKDIR != base / "work":
             raise RuntimeError("Запустите замер в отдельном процессе через python -m benchmarks.clients.")
-        from dave import memory
-        from dave import telegram_bot as bot
+        from chloe import memory
+        from chloe import telegram_bot as bot
 
         try:
             with open(os.devnull, "w") as sink, redirect_stdout(sink):

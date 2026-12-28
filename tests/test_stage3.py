@@ -7,10 +7,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from dave import config, llm, memory, models, system, tools
-from dave.agent import Agent
-from dave.benchmark import summarize
-from dave.reporting import attempted
+from chloe import config, llm, memory, models, system, tools
+from chloe.agent import Agent
+from chloe.benchmark import summarize
+from chloe.reporting import attempted
 
 
 @pytest.fixture
@@ -241,7 +241,7 @@ def test_system_adapter_permissions_and_shell(workspace):
 
 
 def test_native_window_discovery_is_read_only():
-    from dave import desktop
+    from chloe import desktop
 
     if platform.system() in {"Windows", "Darwin"}:
         assert isinstance(desktop._windows(), list)
@@ -258,7 +258,7 @@ def test_native_desktop_permission_check_on_mac(monkeypatch, workspace):
 
 
 def test_gguf_auto_discovery_and_profile_switch(workspace, monkeypatch):
-    monkeypatch.setenv("DAVE_MODEL_DIR", str(workspace))
+    monkeypatch.setenv("CHLOE_MODEL_DIR", str(workspace))
     gguf = workspace / "Ornith-1.5-9B.gguf"
     gguf.touch()
     assert models.resolve("Ornith-1.5-9B").gguf == str(gguf)
@@ -266,7 +266,7 @@ def test_gguf_auto_discovery_and_profile_switch(workspace, monkeypatch):
 
 
 def test_gguf_snapshot_preserves_link_name(tmp_path, monkeypatch):
-    from dave import local_server
+    from chloe import local_server
 
     blob = tmp_path / "abc123"
     blob.write_bytes(b"GGUF")
@@ -395,7 +395,7 @@ def test_process_exit_leaves_recoverable_task(workspace, monkeypatch):
 
     code = """
 import os
-from dave import memory
+from chloe import memory
 task, _, _ = memory.begin("abrupt", "resume after restart")
 memory.checkpoint(task, {"events": [], "revision": 2})
 os._exit(0)
@@ -404,7 +404,7 @@ os._exit(0)
         [sys.executable, "-c", code],
         check=True,
         timeout=30,
-        env={**os.environ, "DAVE_HOME": str(memory.HOME), "DAVE_WORKDIR": str(workspace)},
+        env={**os.environ, "CHLOE_HOME": str(memory.HOME), "CHLOE_WORKDIR": str(workspace)},
     )
     assert memory.tasks("abrupt")[0][2]["revision"] == 2
     script(monkeypatch, answer("back"))
@@ -521,7 +521,7 @@ def test_explicit_dependency_repairs_incorrect_plan_before_a_write(workspace, mo
 
 
 def test_conditional_tasks_keep_their_constraints():
-    from dave.runtime import ordered_file_actions
+    from chloe.runtime import ordered_file_actions
     assert ordered_file_actions("Прочитай a.txt, затем если разрешено, создай b.txt") == []
     assert ordered_file_actions("Прочитай a.csv, затем сохрани результат в b.txt") == [
         "read_table", "write_file"

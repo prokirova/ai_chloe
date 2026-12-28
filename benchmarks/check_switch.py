@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 
 
 def check_conversation():
-    from dave import memory
-    from dave.agent import Agent
-    from dave.local_server import server
+    from chloe import memory
+    from chloe.agent import Agent
+    from chloe.local_server import server
 
     session = "switch-test"
     agent = Agent(allowed_tools=set())
@@ -46,18 +46,18 @@ def check_conversation():
 
 
 def main():
-    # Configure the throwaway SQLite database before dave.config is imported.
+    # Configure the throwaway SQLite database before chloe.config is imported.
     with TemporaryDirectory(prefix="chloe-switch-") as root:
         os.environ.update(
-            DAVE_HOME=str(Path(root) / "db"),
-            DAVE_WORKDIR=str(Path(root) / "work"),
-            DAVE_CTX="8192",
-            DAVE_NUM_PREDICT="256",
-            DAVE_THINK="0",
-            DAVE_LLAMA_URL="http://127.0.0.1:8080/v1",
+            CHLOE_HOME=str(Path(root) / "db"),
+            CHLOE_WORKDIR=str(Path(root) / "work"),
+            CHLOE_CTX="8192",
+            CHLOE_NUM_PREDICT="256",
+            CHLOE_THINK="0",
+            CHLOE_LLAMA_URL="http://127.0.0.1:8080/v1",
         )
-        from dave import memory
-        from dave.local_server import server
+        from chloe import memory
+        from chloe.local_server import server
 
         try:
             check_conversation()

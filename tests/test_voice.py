@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-import dave.telegram_bot as bot
-from dave import memory
-from dave.platform.telegram import TelegramClient
+import chloe.telegram_bot as bot
+from chloe import memory
+from chloe.platform.telegram import TelegramClient
 
 
 def test_missing_whisper_gives_a_clear_install_hint(monkeypatch):
@@ -129,3 +129,35 @@ def test_bad_voice_never_starts_an_action_or_exposes_error(incoming, monkeypatch
     assert len(replies) == 1
     assert "private payload" not in replies[0] + capsys.readouterr().out
     assert ("requirements-voice.txt" in replies[0]) == (failure == "version")
+
+
+@pytest.mark.parametrize("suffix", ["", "конец"])
+def test_text_attachment_reads_only_the_preview(tmp_path, monkeypatch, suffix):
+    sent, requests = [], []
+    monkeypatch.setattr(bot, "TELEGRAM_ALLOWED_ID", 72)
+    monkeypatch.setattr(bot, "WORKDIR", tmp_path)
+    monkeypatch.setattr(bot, "pending", {})
+    monkeypatch.setattr(bot, "projects", {})
+    monkeypatch.setattr(bot, "remote", None)
+    monkeypatch.setattr(bot, "dispatch", lambda text, *args: requests.append(text) or "ok")
+    body = "ё🚀" * 10000
+
+    async def get_file():
+        async def download_to_drive(path):
+            Path(path).write_text(body + suffix, encoding="utf-8")
+
+        return SimpleNamespace(download_to_drive=download_to_drive)
+
+    async def reply(text):
+        sent.append(text)
+
+    document = SimpleNamespace(file_size=63128, file_name="Текст.txt", get_file=get_file)
+    message = SimpleNamespace(voice=None, audio=None, document=document, caption="Прочти", reply_text=reply)
+    user = SimpleNamespace(id=72)
+    update = SimpleNamespace(effective_user=user, effective_chat=user, message=message)
+    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: pytest.fail("unbounded read"))
+    asyncio.run(bot._handle(update, None))
+    assert sent == ["ok"] and len(requests) == 1
+    assert body in requests[0] and "конец" not in requests[0]
+    assert ("truncated" in requests[0]) == bool(suffix)
+    assert next((tmp_path / "inbox").iterdir()).read_bytes() == (body + suffix).encode("utf-8")

@@ -23,7 +23,22 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: python -m pip install -r requirements-dev.txt -r requirements-desktop.txt
+      - run: python -m pip install --no-deps --editable .
       - run: python -m pip check
+      - name: Check installed Chloe entry points outside the source tree
+        working-directory: ${{ runner.temp }}
+        env:
+          CHLOE_HOME: ${{ runner.temp }}/chloe-ci-data
+          CHLOE_WORKDIR: ${{ runner.temp }}/chloe-ci-work
+          PYTHON_DOTENV_DISABLED: "1"
+        run: |
+          python -m chloe --version
+          python -m chloe --help
+          python -m chloe code --help
+          python -m chloe telegram --help
+          python -m chloe serve --help
+          python -m chloe connect --help
+      - run: python -m benchmarks.scenarios --help
       - run: python -m pytest -q --junitxml=tests.xml
       - uses: actions/upload-artifact@v4
         if: always()

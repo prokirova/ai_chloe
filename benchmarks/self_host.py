@@ -16,7 +16,7 @@ def prepare(root):
     source = Path(__file__).resolve().parents[1]
     git(root, "init", "-b", "main")
     # Copy only tracked Python source and tests. Never copy .env, weights, databases or the Git directory.
-    names = git(source, "ls-files", "-z", "dave", "tests", "benchmarks").decode().split("\0")
+    names = git(source, "ls-files", "-z", "chloe", "tests", "benchmarks").decode().split("\0")
     for name in names:
         original = source / name
         if not name.endswith(".py") or original.is_symlink() or not original.is_file():
@@ -25,7 +25,7 @@ def prepare(root):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(original.read_text("utf-8-sig").encode())
     (root / "tests/test_extension.py").write_text(
-        "from dave.reporting import requested_files\n\n"
+        "from chloe.reporting import requested_files\n\n"
         "def test_config_names():\n"
         "    assert requested_files('Save config.toml and save settings.ini') == ['config.toml', 'settings.ini']\n"
         "    assert requested_files('save table.csv') == ['table.csv']\n"
@@ -37,10 +37,10 @@ def prepare(root):
 
 
 def evaluate(root):
-    from dave.coding.processes import run_tests
-    from dave.coding.project import Project
+    from chloe.coding.processes import run_tests
+    from chloe.coding.project import Project
 
-    path = "dave/reporting.py"
+    path = "chloe/reporting.py"
     prepare(root)
     baseline = snapshot(root)
     command = [
@@ -96,7 +96,7 @@ def evaluate(root):
         start = time.monotonic()
         answer = project.ask(
             "Добавь поддержку расширений toml и ini в регулярное выражение _SAVE "
-            "в dave/reporting.py, чтобы requested_files распознавала запросы на сохранение таких файлов. "
+            "в chloe/reporting.py, чтобы requested_files распознавала запросы на сохранение таких файлов. "
             "Сохрани остальные расширения. Меняй только список расширений. Проверь тестами."
         )
         print(answer)
@@ -129,15 +129,15 @@ def main():
         root = folder / "copy"
         root.mkdir()
         os.environ.update(
-            DAVE_HOME=str(folder / "db"),
-            DAVE_WORKDIR=str(folder / "work"),
-            DAVE_LLAMA_URL="http://127.0.0.1:8080/v1",
-            DAVE_CTX="8192",
-            DAVE_NUM_PREDICT="1536",
-            DAVE_THINK="0",
+            CHLOE_HOME=str(folder / "db"),
+            CHLOE_WORKDIR=str(folder / "work"),
+            CHLOE_LLAMA_URL="http://127.0.0.1:8080/v1",
+            CHLOE_CTX="8192",
+            CHLOE_NUM_PREDICT="1536",
+            CHLOE_THINK="0",
         )
-        from dave import memory
-        from dave.local_server import server
+        from chloe import memory
+        from chloe.local_server import server
 
         try:
             report = evaluate(root)

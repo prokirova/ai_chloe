@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from dave.platform.client import Client
+from chloe.platform.client import Client
 
 TOKEN = "local-test-" * 4
 

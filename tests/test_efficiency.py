@@ -8,11 +8,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-import dave.agent as agent_mod
-import dave.llm as llm
-import dave.tools as tools_module
-from dave.agent import FINAL_STEP, RUSSIAN_MONTHS, Agent
-from dave.tools import Tools
+import chloe.agent as agent_mod
+import chloe.llm as llm
+import chloe.tools as tools_module
+from chloe.agent import FINAL_STEP, RUSSIAN_MONTHS, Agent
 
 
 def call(name, **args):

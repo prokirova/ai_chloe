@@ -8,8 +8,8 @@ from types import SimpleNamespace as NS
 import pytest
 from openpyxl import load_workbook
 
-from dave import agent, config, inventory, llm, memory, tools
-from dave.agent import Agent
+from chloe import agent, config, inventory, llm, memory, tools
+from chloe.agent import Agent
 
 REQUEST = (
     "Найди в рабочей папке созданные тобой тестовые файлы, составь таблицу с их названиями "

@@ -3,6 +3,9 @@
 
 # venv
 .venv/
+*.egg-info/
+/build/
+/dist/
 
 # pycache
 __pycache__/

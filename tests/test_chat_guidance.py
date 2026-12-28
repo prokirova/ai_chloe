@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from dave import agent, cli, llm, memory, telegram_bot
+from chloe import agent, cli, llm, memory, telegram_bot
 
 
 @pytest.fixture(params=["cli", "telegram"])
@@ -145,7 +145,7 @@ def test_unsolicited_tool_during_how_to_is_never_run(monkeypatch):
 
 
 def test_server_permission_policy_does_not_turn_advice_into_approval(monkeypatch, tmp_path):
-    from dave.platform.service import Platform
+    from chloe.platform.service import Platform
 
     monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
     answer = "Имя выбирают при создании бота. Проверьте его и подтвердите выбор."
@@ -161,3 +161,98 @@ def test_server_permission_policy_does_not_turn_advice_into_approval(monkeypatch
         events, _ = server.events(jid=job["id"])
         assert sum(event["type"] == "model.started" for event in events) == 1
         assert not any(event["type"] == "tool.started" for event in events)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Меня зовут Chloe. Кира создала меня.",
+        "Я Хлоя. Я была создана Кирой.",
+        "Меня создала Кира.",
+        "I'm Chloe. I was created by Kira.",
+    ],
+)
+def test_author_attribution_is_not_a_completed_action(chat, reply):
+    assert chat.ask("Как тебя зовут и кто тебя создал?", reply) == reply
+    assert len(chat.calls) == 1 and not chat.agent.exit_code
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Кира создала меня. Я записала данные.",
+        "Я была создана Кирой, а копия создана в каталоге.",
+        "I was created by Kira. File created by Kira.",
+        "Меня создала Кира. Каталог удалён.",
+    ],
+)
+def test_author_attribution_does_not_hide_unverified_work(reply):
+    assert agent.claims_action(reply)
+
+
+def test_author_question_distinguishes_the_developer_from_the_user(chat):
+    result = chat.ask("Кто тебя разработал?", "Мой автор — Кира.")
+    assert result == "Мой автор — Кира."
+    assert "developer's role and name" in chat.calls[0]["messages"][0]["content"]
+
+
+def test_retry_for_a_chat_answer_does_not_turn_it_into_instructions(chat):
+    result = chat.ask("Как тебя зовут?", "Я открыла файл.", "Меня зовут Хлоя.")
+    assert result == "Меня зовут Хлоя."
+    assert len(chat.calls) == 2 and not any(item["tools"] for item in chat.calls)
+    assert "asked for instructions" not in chat.calls[-1]["messages"][-1]["content"]
+
+
+def test_teaching_prompt_describes_the_concept_before_the_example(chat):
+    answer = "Медиана — центральное значение упорядоченного ряда. Для 3, 5, 9 это 5."
+    assert chat.ask("Объясни медиану на примере чисел 3, 5, 9.", answer) == answer
+    request = chat.calls[0]
+    assert not request["tools"]
+    assert "definition" in request["messages"][0]["content"]
+
+
+def test_draft_starts_with_requested_content_without_executing_tools(chat):
+    answer = "День 1. Циклы. День 2. Практика."
+    assert chat.ask("Набросай план изучения циклов на два дня.", answer) == answer
+    request = chat.calls[0]
+    assert not request["tools"]
+    assert "requested draft" in request["messages"][0]["content"]
+    assert "рада знакомству" not in request["messages"][0]["content"].lower()
+
+
+def test_draft_plus_external_action_does_not_force_chat():
+    from chloe.intent import conversation_instruction
+    assert not conversation_instruction("Составь план и сохрани его в мой план.txt", [])
+
+
+def test_request_for_a_saved_example_still_allows_tools():
+    from chloe.intent import conversation_instruction
+    assert not conversation_instruction("Объясни цикл на примере и запиши ответ в cycle.md", [])
+
+
+@pytest.mark.parametrize("partial", ["Меня зовут Хлоя.", "I'm Chloe."])
+def test_name_request_in_two_languages_keeps_both_spellings(chat, partial):
+    answer = chat.ask("Как тебя зовут на русском и на английском?", partial)
+    assert "Хлоя" in answer and "Chloe" in answer and not chat.agent.exit_code
+
+
+def test_translating_another_persons_name_never_inserts_the_assistants_name():
+    from chloe.intent import format_reply
+    text = "Как пишется по-русски и на английском имя Анна?"
+    assert format_reply(text, "Анна / Anna") == "Анна / Anna"
+
+
+def test_greeting_agrees_with_chloe_in_saved_dialog(chat):
+    reply = chat.ask("Меня зовут Вера. В память не сохраняй.", "Привет, Вера! Рад знакомству.")
+    assert reply == "Привет, Вера! Рада знакомству."
+
+
+def test_introduction_does_not_override_translations_quotes_or_actions():
+    from chloe.intent import conversation_instruction, format_reply
+
+    assert "English" in conversation_instruction("Hello, my name is Jeremy. Don't save this.", [])
+    assert not conversation_instruction("Меня зовут Павел. Создай файл notes.txt", [])
+    assert format_reply("Привет", "Я готов помочь") == "Я готова помочь"
+    assert format_reply("Привет", "«Рад знакомству»") == "«Рад знакомству»"
+    assert format_reply("Я переводчик. Переведи I am happy to help.", "Рад помочь") == "Рад помочь"
+    assert format_reply("Моё имя Лев. Напиши от моего лица.", "Рад знакомству") == "Рад знакомству"

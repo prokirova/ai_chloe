@@ -12,16 +12,16 @@ from tempfile import TemporaryDirectory
 
 def run_turn(root, expected, resume):
     os.environ.update(
-        DAVE_HOME=str(root / "db"),
-        DAVE_WORKDIR=str(root / "work"),
-        DAVE_LLAMA_URL="http://127.0.0.1:8080/v1",
-        DAVE_CTX="8192",
-        DAVE_NUM_PREDICT="1024",
-        DAVE_THINK="0",
+        CHLOE_HOME=str(root / "db"),
+        CHLOE_WORKDIR=str(root / "work"),
+        CHLOE_LLAMA_URL="http://127.0.0.1:8080/v1",
+        CHLOE_CTX="8192",
+        CHLOE_NUM_PREDICT="1024",
+        CHLOE_THINK="0",
     )
-    from dave import memory, tools
-    from dave.agent import Agent
-    from dave.local_server import server
+    from chloe import memory, tools
+    from chloe.agent import Agent
+    from chloe.local_server import server
 
     session = "recovery-test"
     path = root / "work" / "log.txt"
