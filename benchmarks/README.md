@@ -61,7 +61,7 @@
 1c4cc21c4fcef3a7ff8d9005db72dc5223c59a06a800fcab40637e0b17acd5fa  NeoHorse-1-9B.gguf
 ```
 
-[Команды запуска и методика](../STAGE3.md#benchmark). Для пересчёта таблицы из сохранённых JSON выполните в корне проекта следующую команду.
+[Команды запуска и методика](../HANDOFF.md#сравнение-моделей). Для пересчёта таблицы из сохранённых JSON выполните в корне проекта следующую команду.
 
 ```sh
 python -m chloe.benchmark --compare benchmarks/OCC-4B.json benchmarks/Ornith-1.5-9B.json benchmarks/NeoHorse-1-9B.json
