@@ -327,7 +327,7 @@ python -m benchmarks.check_resume
 | Работа с кодом | `chloe/coding/runtime.py`, `workspace.py`, `processes.py` |
 | Клиенты и сервер | `chloe/telegram_bot.py`, `chloe/platform/api.py`, `extensions.py`, `service.py` |
 | Воспроизведение | `chloe/benchmark.py`, `benchmarks/cases.py`, `scenarios.py`, `scenario_worker.py`, `scenario_checks.py`, `performance.py`, [проверки CI](../../.github/workflows/stability.yml) |
-| Проверки и документация | [tests](../../tests), [установка и запуск](../../README.md), [переход к Stage 6](../../HANDOFF_STAGE6.md), файлы HANDOFF и Stage 3–5 |
+| Проверки и документация | [tests](../../tests), [установка и запуск](../../README.md), [состояние Chloe и план Stage 6](../../HANDOFF.md), инструкции Stage 3–5 |
 
 Таблица перечисляет места содержательных правок. Переименование затронуло и другие импорты, сообщения, пути примеров и стенды. После сопоставления прежнего и нового имени пакета все 118 исходных файлов из `3e9bdda` имеют соответствие в рабочей копии. В индекс Git ничего не добавлялось.
 

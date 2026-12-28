@@ -7,8 +7,11 @@ import logging
 import sqlite3
 import os
 import re
+import shutil
+import stat
 import tempfile
 import threading
+import unicodedata
 from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -309,6 +312,70 @@ def _version(info):
     # (creation vs. metadata change). Both expose the same explicit birth time.
     stamp = info.st_birthtime_ns if os.name == "nt" and hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp
+
+
+def directory_target(value):
+    """Resolve a user-supplied directory without guessing a home-relative shell command."""
+    raw = Path(value)
+    if not raw.name or ".." in raw.parts or not value.isprintable() or any(c in value for c in "*?"):
+        raise ValueError("Укажите один точный путь к папке. Путь с пробелами заключите в кавычки.")
+    home, work = Path.home().resolve(), WORKDIR.resolve()
+    if raw.parts[0] == "~":
+        candidates = [home.joinpath(*raw.parts[1:])]
+    elif raw.is_absolute():
+        candidates = [raw]
+    elif raw.anchor:
+        raise ValueError("Укажите полный путь с диском.")
+    elif value.rstrip("/\\" if os.name == "nt" else "/") == raw.name:
+        roots = [work]
+        if not workspace_only.get():
+            roots.extend([home, desktop_path(), home / "Documents", home / "Downloads"])
+        candidates = [root / value for root in dict.fromkeys(roots) if root.is_relative_to(home) or root == work]
+    else:
+        candidates = [work / raw]
+
+    matches = {}
+    for candidate in candidates:
+        path = _safe_path(candidate)
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if path != candidate or stat.S_ISLNK(info.st_mode) or candidate.is_junction():
+            raise ValueError("Укажите прямой путь к папке без ссылок.")
+        if stat.S_ISDIR(info.st_mode):
+            matches[path] = _version(info)
+    if not matches:
+        raise ValueError(f"Папка «{value}» не найдена. Уточните полный путь.")
+    if len(matches) > 1:
+        raise ValueError("Найдено несколько папок. Уточните полный путь:\n" + "\n".join(map(str, matches)))
+    path, version = next(iter(matches.items()))
+    # On a case-insensitive Mac, resolve() preserves the input spelling of .CHLOE.
+    # Fold only for protection checks, never for selecting or removing a directory.
+    def key(folder):
+        return Path(unicodedata.normalize("NFC", str(folder)).casefold())
+
+    target = key(path)
+    private = (key(HOME.resolve()), key(home / ".chloe"))
+    protected = (*private, key(home), key(work), key(Path.cwd()), key(home / "Library"))
+    if (path.is_mount() or any(root.is_relative_to(target) for root in protected)
+            or any(target.is_relative_to(root) for root in private)):
+        raise ValueError(f"Удаление защищённого или активного каталога запрещено — {path}")
+    return path, version
+
+
+def remove_directory(value, selected):
+    """Recheck the selection after approval, then require absence of the exact entry."""
+    path, _ = selected
+    if directory_target(value) != selected:
+        raise ValueError("Папка изменилась во время подтверждения. Проверьте путь.")
+    execution.check()
+    shutil.rmtree(path)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError(f"После операции путь всё ещё существует — {path}")
 
 
 def _file_version(path):
@@ -1336,6 +1403,13 @@ class Tools:
 
     # ---- shell ----
     def run_shell(self, command):
+        # A forced recursive command can return 0 for a missing or guessed path.
+        if re.search(
+            r"(?i)(?:^|[;&|\n])\s*(?:sudo\s+)?(?:(?:/usr)?/bin/)?"
+            r"(?:rm\s+(?:-\w+\s+)*-(?:\w*r\w*|-recursive)\b|"
+            r"(?:rd|rmdir)\b[^;&|\n]*\s/s\b|remove-item\b[^;&|\n]*\s-recurse\b)", command
+        ):
+            return "Error: для удаления папки укажите её явно в чате: «удали папку <путь>»."
         if not self.confirm(f"Run shell command in {WORKDIR}:\n$ {command}"):
             return "User declined."
         return self.system.shell(command, WORKDIR)

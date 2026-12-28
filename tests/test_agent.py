@@ -84,6 +84,91 @@ def last_tool_result(history):
     return [m for m in history if isinstance(m, dict) and m.get("role") == "tool"][-1]["content"]
 
 
+def test_remove_folder_uses_user_target_not_guessed_shell_path(env, monkeypatch):
+    target = env.workspace.parent / "Documents" / "DaveWorkspace"
+    target.mkdir(parents=True)
+    (target / "marker").write_text("temporary")
+    monkeypatch.setattr(env.agent.tools.system, "shell", lambda *args: pytest.fail("unexpected shell"))
+    seen = script(monkeypatch, reply(calls=[call("run_shell", command="rm -rf ~/DaveWorkspace")]),
+                  reply("Папка удалена."))
+    questions = []
+    answer = env.agent.run("удали папку DaveWorkspace", env.session, lambda q: questions.append(q) or True)
+    assert not seen and len(questions) == 1 and str(target) in questions[0]
+    assert not target.exists() and str(target) in answer and env.agent.exit_code == 0
+
+
+def test_remove_folder_never_falls_back_from_explicit_path_or_guesses_between_matches(env):
+    first = env.workspace / "DaveWorkspace"
+    second = env.workspace.parent / first.name
+    first.mkdir()
+    answer = env.agent.run("удали папку ~/DaveWorkspace", env.session, pytest.fail)
+    assert "не найдена" in answer and env.agent.exit_code and first.exists()
+    second.mkdir()
+    answer = env.agent.run("удали папку DaveWorkspace", env.session, pytest.fail)
+    assert str(first) in answer and str(second) in answer and env.agent.exit_code
+    env.agent.run(f'удали папку "{first}"', env.session, lambda q: str(first) in q)
+    assert second.is_dir() and not first.exists() and not env.agent.exit_code
+
+
+def test_remove_folder_requires_shell_access_and_approval(env):
+    path = env.workspace / "my folder"
+    path.mkdir()
+    text = "удали папку «my folder»"
+    restricted = Agent(allowed_tools={"list_dir"})
+    restricted.run(text, env.session, pytest.fail)
+    assert restricted.exit_code and path.is_dir()
+    assert "отменено" in env.agent.run(text, env.session, lambda q: False)
+    assert env.agent.exit_code and path.is_dir()
+
+
+def test_remove_folder_rechecks_identity_after_approval(env):
+    path = env.workspace / "DaveWorkspace"
+    path.mkdir()
+
+    def replace(_):
+        path.rename(path.with_name("original"))
+        path.mkdir()
+        return True
+
+    env.agent.run("удали папку DaveWorkspace", env.session, replace)
+    assert env.agent.exit_code and path.is_dir() and path.with_name("original").is_dir()
+
+
+def test_remove_folder_requires_verified_absence(env, monkeypatch):
+    path = env.workspace / "DaveWorkspace"
+    path.mkdir()
+    monkeypatch.setattr(tools_module.shutil, "rmtree", lambda path: None)
+    answer = env.agent.run("удали папку DaveWorkspace", env.session, lambda q: True)
+    assert env.agent.exit_code and "всё ещё существует" in answer and path.is_dir()
+
+
+def test_remove_folder_rejects_private_and_active_paths_even_with_different_case(env):
+    private = env.workspace.parent / ".chloe"
+    (private / "data").mkdir(parents=True)
+    for path in (private, env.workspace, env.workspace.parent, "~/.CHLOE", "~/.CHLOE/data", "~/WORKSPACE"):
+        env.agent.run(f'удали папку "{path}"', env.session, pytest.fail)
+        assert env.agent.exit_code and env.workspace.is_dir() and (private / "data").is_dir()
+
+
+def test_remove_folder_rejects_symlink(env):
+    target = env.workspace / "real"
+    target.mkdir()
+    link = env.workspace / "alias"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    env.agent.run("удали папку alias", env.session, pytest.fail)
+    assert env.agent.exit_code and link.is_symlink() and target.is_dir()
+
+
+@pytest.mark.parametrize("command", ["rm -rf ~/DaveWorkspace", "rmdir /q /s DaveWorkspace"])
+def test_recursive_shell_cannot_report_success_for_missing_directory(env, monkeypatch, command):
+    monkeypatch.setattr(env.agent.tools.system, "shell", lambda *args: pytest.fail("unexpected shell"))
+    env.agent.tools.confirm = pytest.fail
+    assert env.agent.tools.run_shell(command).startswith("Error:")
+
+
 def test_excel_range_can_be_read_again_after_write(env, monkeypatch):
     from openpyxl import Workbook
 

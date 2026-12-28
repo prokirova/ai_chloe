@@ -19,6 +19,7 @@ from .intent import (
     SINGLE_NUMBER,
     FileIntent,
     concise_read_result,
+    directory_to_remove,
     answer_only,
     explicit_write,
     conversation_instruction,
@@ -770,6 +771,7 @@ class Agent:
             if resume is not None:
                 resumed = memory.begin(session, "", resume)
                 _, text, _ = resumed
+            removal = directory_to_remove(text)
             request = inventory.parse(text) if not resumed or resumed[2].get("inventory") else None
             if (
                 request
@@ -779,7 +781,7 @@ class Agent:
                 raise ValueError("Для инвентаризации нужны инструменты работы с файлами и таблицами.")
             profile = self.profile or (models.resolve(key) if key else None)
             clarify = not resumed and BOT_ID_CHANGE.fullmatch(text.strip())
-            if self.profile is None and not request and not clarify:
+            if self.profile is None and not request and not clarify and removal is None:
                 host = (profile or models.resolve("ollama")).check_settings()
                 if host and not (
                     confirm
@@ -814,12 +816,36 @@ class Agent:
                     + ", ".join(sorted(stale))
                     + ". Продолжение остановлено до проверки."
                 )
+            if removal is not None:
+                self.tools.pending_steps = []
+                return self._remove_directory(removal, session, confirm, on_tool, Journal(number, state))
             return self._execute(
                 text, session, confirm, on_tool, profile, Journal(number, state), resume is not None, request
             )
         except BaseException:
             memory.finish(number, session, keep=True)
             raise
+
+    def _remove_directory(self, value, session, confirm, on_tool, journal):
+        # Keep the existing shell permission. The model cannot select or substitute a target.
+        if "run_shell" not in self.tools.parameters:
+            return self._finish(session, "Удаление папок недоступно в этой сессии.", [], failed=True)
+        if journal.events:
+            return self._finish(session, "Проверьте результат предыдущих действий и задайте путь заново.", [], failed=True)
+        try:
+            selected = tools.directory_target(value)
+            path = str(selected[0])
+            if not confirm or confirm(f"Безвозвратно удалить папку со всем содержимым?\n{path}") is not True:
+                return self._finish(session, "Удаление отменено.", [], failed=True)
+            with execution.operation("tool", name="remove_directory"):
+                if on_tool:
+                    on_tool("remove_directory", {"path": path})
+                journal.before("remove_directory")
+                tools.remove_directory(value, selected)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return self._finish(session, f"Удаление не подтверждено. {exc}", [], failed=True)
+        self.operations.append(("remove_directory", path, True))
+        return self._finish(session, f"Папка удалена — {path}", [])
 
     def _workspace_inventory(self, request, journal, on_tool):
         session = self.tools.session

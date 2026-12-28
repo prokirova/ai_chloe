@@ -5,6 +5,26 @@ from dataclasses import dataclass
 
 from . import APP_NAME, APP_NAME_RU
 
+_REMOVE_DIRECTORY = re.compile(
+    r"(?i)^(?:пожалуйста[, ]+|please )?(?:удали(?:те|ть)?\s+(?:папку|каталог|директорию)|"
+    r"(?:delete|remove)\s+(?:the\s+)?(?:folder|directory))\b"
+)
+
+
+def directory_to_remove(text):
+    """Only a direct, single-folder request supplies a target. Never infer one from model output."""
+    text = text.strip()
+    match = _REMOVE_DIRECTORY.match(text)
+    if not match:
+        return None
+    value = text[match.end():].strip()
+    quoted = re.fullmatch(r'''(?:"([^"]+)"|«([^»]+)»|'([^']+)'|`([^`]+)`)[.!]?''', value)
+    if quoted:
+        return next(part for part in quoted.groups() if part)
+    # An incomplete or compound request needs clarification, not a guessed first word.
+    return value if re.fullmatch(r"[\w./\\~:-]+", value) else ""
+
+
 _FILE = re.compile(
     r"(?i)\b(?:файл\w*|таблиц\w*|ячейк\w*|книг[аеу]|папк\w*|каталог\w*|files?|workbooks?|spreadsheets?)\b"
     r"|\.(?:txt|csv|xlsx|py|json|ya?ml|html|log|md)\b"

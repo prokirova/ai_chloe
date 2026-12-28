@@ -48,7 +48,7 @@ python -m chloe
 - [Локальный сервер, сессии, фоновые задания и MCP](STAGE5.md)
 - [Работа с проектами, тестами и откатом](STAGE4.md)
 - [Установка, смена моделей и восстановление задач](STAGE3.md)
-- [Проверка режима программирования на реальных моделях](benchmarks/stage4/README.md)
+- [Состояние Chloe, проверки на Mac и результаты Stage 4](HANDOFF.md)
 - [Сравнение OCC-4B, Ornith и NeoHorse на Stage 3](benchmarks/README.md)
 - [Как воспроизвести сравнение моделей](STAGE3.md#benchmark)
 
