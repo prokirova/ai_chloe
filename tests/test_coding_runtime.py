@@ -705,6 +705,13 @@ def test_reason_for_rejected_review_answer(project, monkeypatch, answer, reason)
     assert project.exit_code and reason in report
 
 
+def test_empty_api_answer_suggests_local_mode(project, monkeypatch):
+    monkeypatch.setattr(project, "profile", lambda: Profile("zai", "fake"))
+    backend(monkeypatch, read_range(end=1), "")
+    report = project.command("/review Вызови read_code один раз для app.py со строк 1 по 1")
+    assert project.exit_code and "/local" in report and "/api" not in report
+
+
 def test_repeated_search_skips_only_visible_unchanged_scope(project, monkeypatch):
     done = []
     project.notify = done.append

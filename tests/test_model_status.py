@@ -64,6 +64,39 @@ def test_standalone_offline_profile_and_recovery(local):
     assert memory.recent(sid) == [{"role": "user", "content": "history marker"}]
 
 
+def test_local_mode_exits_api_even_before_llama_starts(local):
+    requests, online = local
+    sid = "switch-while-offline"
+    memory.model(sid, "llama/tiny")
+    chat = Agent()
+    assert "zai/glm-fake" in chat.command("/api", sid)
+    reply = chat.command("/local", sid)
+    assert "llama/tiny" in reply and "недоступ" in reply and "/api" not in reply
+    assert memory.model(sid) == "llama/tiny" and memory.preferred_model(sid, "api") == "zai"
+    assert "недоступ" in Agent().run("локальный запрос", sid, pytest.fail)
+    assert len(requests) == 2 and not memory.recent(sid)
+    online.append(True)
+    assert "ctx=4096" in Agent().command("/model", sid)
+    assert "zai/glm-fake" in Agent().command("/api", sid)
+
+
+@pytest.mark.parametrize("status", [503, 401])
+def test_local_mode_distinguishes_startup_from_bad_credentials(local, monkeypatch, status):
+    def handle(request):
+        return httpx.Response(status, json={"error": {"message": TOKEN}})
+
+    monkeypatch.setattr(llm, "_http_client", lambda url: httpx.Client(transport=httpx.MockTransport(handle)))
+    sid = f"switch-status-{status}"
+    chat = Agent()
+    chat.command("/api", sid)
+    reply = chat.command("/local", sid)
+    assert TOKEN not in reply
+    if status == 503:
+        assert "пока не готов" in reply and memory.model(sid) == "llama" and not chat.exit_code
+    else:
+        assert memory.model(sid) == "zai" and chat.exit_code
+
+
 def test_status_distinguishes_wrong_model_without_echoing_server_data(local, monkeypatch):
     def handle(request):
         return httpx.Response(200, json={"data": [{"id": TOKEN}]})

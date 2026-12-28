@@ -35,6 +35,10 @@ class ModelNotFound(ValueError):
     """The provider answered but does not serve the selected model."""
 
 
+class ModelServerUnavailable(ValueError):
+    """The configured server is offline or still loading the model."""
+
+
 def model_error(exc, profile=None):
     """Never put an SDK error, prompt, or provider response into chat history."""
     if isinstance(exc, ModelError):
@@ -482,13 +486,20 @@ def validate_profile(profile):
         executable()
     elif profile.provider == "llama":
         spec = PROVIDERS["llama"]
+        unavailable = "Сервер модели llama.cpp недоступен. Проверьте CHLOE_LLAMA_URL и запуск llama-server."
         try:
             with _http_client(spec["base_url"]) as http, OpenAI(
                 base_url=spec["base_url"], api_key=spec["api_key"], timeout=5, max_retries=0, http_client=http,
             ) as client:
                 available = {item.id: item for item in client.models.list()}
-        except (OpenAIError, httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, AttributeError, TypeError):
-            raise ValueError("Сервер модели llama.cpp недоступен. Проверьте CHLOE_LLAMA_URL и запуск llama-server.") from None
+        except (APIConnectionError, httpx.TransportError, OSError):
+            raise ModelServerUnavailable(unavailable) from None
+        except APIStatusError as exc:
+            if exc.status_code == 503:
+                raise ModelServerUnavailable("Сервер llama.cpp пока не готов. Проверьте /model после загрузки.") from None
+            raise ValueError(unavailable) from None
+        except (OpenAIError, httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError, TypeError):
+            raise ValueError(unavailable) from None
         if profile.model not in available:
             raise ModelNotFound(f"Модель {profile.model} недоступна. Сервер llama.cpp предлагает {list(available)[:5]}.")
         meta = getattr(available[profile.model], "meta", None)

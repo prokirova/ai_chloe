@@ -12,6 +12,18 @@ from . import config
 COMMANDS = {"/model", "/models", "/api", "/local"}
 LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 LABELS = {"api": "API", "local": "локальная модель", "remote": "удалённый сервер"}
+LOCAL_HINT = "Для перехода на локальную модель введите /local."
+_LOCAL_REQUEST = re.compile(
+    r"(?:пожалуйста[, ]+)?(?:переключи(?:сь| меня)?|перейди|вернись|верни меня|мне нужно переключиться)"
+    r"\s+(?:с\s+(?:api|апи|z\.ai)\s+)?на\s+(?:локальн(?:ую(?:\s+модель)?|ый\s+профиль)|локалку)"
+    r"|(?:switch|go back)\s+(?:from\s+(?:the\s+)?api\s+)?to\s+(?:the\s+)?local(?:\s+model)?",
+    re.I,
+)
+
+
+def local_request(text):
+    """Only direct text commands may change the session before a model is contacted."""
+    return bool(_LOCAL_REQUEST.fullmatch(text.strip().rstrip(".!")))
 
 
 @dataclass(frozen=True)
@@ -191,7 +203,8 @@ def select(session, current, command, argument=""):
     if command == "/model" and not argument:
         profile = _resolve(current, available)
         alias = "" if current == f"{profile.provider}/{profile.model}" else f"{current} · "
-        return current, f"Профиль {alias}{profile.describe()}\n{_status(profile)}"
+        hint = " " + LOCAL_HINT if profile.kind == "api" else ""
+        return current, f"Профиль {alias}{profile.describe()}\n{_status(profile)}{hint}"
 
     try:
         previous = _resolve(current, available).kind
@@ -209,10 +222,23 @@ def select(session, current, command, argument=""):
     profile = _resolve(key, available)
     if command in {"/api", "/local"} and profile.kind != command[1:]:
         raise ValueError(f"Этот профиль не подходит для {command}. Выберите профиль через /models.")
+    note = ""
     # A remote provider is only contacted by an explicitly approved turn.
     if not profile.check_settings():
-        profile = llm.validate_profile(profile)
+        try:
+            profile = llm.validate_profile(profile)
+        except llm.ModelServerUnavailable as exc:
+            # /local selects local-only mode even before llama.cpp is ready.
+            # An explicitly named profile must still pass validation.
+            if command == "/local" and not argument:
+                note = f"\n{exc} Запросы в API не отправляются."
+            elif command == "/local" and previous == "api":
+                raise ValueError(f"{exc} Профиль API не изменён. {LOCAL_HINT}") from None
+            else:
+                raise
+    if profile.kind == "api":
+        note = "\n" + LOCAL_HINT
     choices = [(previous, current)] if previous else []
     choices.append((profile.kind, key))
     memory.model(session, key, choices=choices)
-    return key, f"{profile.describe()} · {LABELS[profile.kind]}"
+    return key, f"{profile.describe()} · {LABELS[profile.kind]}{note}"

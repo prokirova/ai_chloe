@@ -33,12 +33,14 @@ def main(argv=()):
     options = parser.parse_args(argv)
     if options.switch or options.model is not None:
         try:
-            models.select(
+            _, selection = models.select(
                 "cli",
                 memory.model("cli") or config.LLM_PROVIDER,
                 options.switch or "/model",
                 options.model or "",
             )
+            if options.switch == "/local":
+                print(selection)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
     agent = Agent()

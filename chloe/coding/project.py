@@ -171,6 +171,8 @@ class Project:
 
         if not text:
             return ""
+        if models.local_request(text):
+            text = "/local"
         if not text.startswith("/"):
             return self.ask(text)
         cmd, *rest = text.split(maxsplit=1)

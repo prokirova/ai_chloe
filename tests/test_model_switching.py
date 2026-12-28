@@ -235,6 +235,42 @@ def test_switch_api_works_during_local_outage(provider, monkeypatch):
     memory.model(sid, "llama")
     chat = Agent()
     assert "zai/glm-test" in chat.command("/api", sid)
-    assert "llama.cpp" in chat.command("/local llama", sid)
+    reply = chat.command("/local llama", sid)
+    assert "llama.cpp" in reply and "/local" in reply and chat.exit_code == 1
     assert memory.model(sid) == "zai"
     assert not provider
+
+
+@pytest.mark.parametrize("text", [
+    "Переключись с API на локальную модель.",
+    "Мне нужно переключиться с API на локальную модель",
+    "Переключи меня на локалку",
+])
+def test_local_request_is_a_control_before_cloud_consent(provider, tmp_path, text):
+    chat = Agent()
+    sid = "switch-by-text"
+    chat.command("/model ollama/tiny", sid)
+    chat.command("/api", sid)
+    assert "/local" in chat.command("/api", sid)
+    assert "/local" in chat.command("/model", sid)
+    reply = core.respond(chat, text, sid, pytest.fail)
+    assert "ollama/tiny" in reply and memory.model(sid) == "ollama/tiny"
+    assert not memory.recent(sid)
+    with Project(tmp_path, model="ollama/project-local", confirm=pytest.fail) as project:
+        project.command("/api")
+        assert "ollama/project-local" in project.command("Вернись на локальную модель")
+        assert project.model == "ollama/project-local"
+    assert not provider
+
+
+@pytest.mark.parametrize("text,literal", [
+    ("Переключись с API на локальную модель", True),
+    ("Как переключиться с API на локальную модель?", False),
+    ("Не переключайся на локальную модель", False),
+    ("Переключись на окно Chrome", False),
+])
+def test_only_explicit_text_requests_change_mode(text, literal):
+    prompts = []
+    chat = NS(run=lambda message, *_: prompts.append(message))
+    core.respond(chat, text, "unrelated", None, literal=literal)
+    assert prompts == [text]

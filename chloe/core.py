@@ -13,6 +13,8 @@ _FORGET = re.compile(
 
 def respond(agent, text, session, confirm, *, literal=False):
     """Attachments and transcripts may be prompts but never control commands."""
+    if not literal and models.local_request(text):
+        text = "/local"
     command, *rest = text.strip().split(maxsplit=1) or [""]
     agent.exit_code = 0
     if not literal:

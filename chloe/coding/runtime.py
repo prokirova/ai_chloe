@@ -715,8 +715,9 @@ class CodingRun:
                 if missing_edit:
                     return "Изменения в файлах проекта не подтверждены.", False
                 if not text:
+                    switch = "/api" if self.profile.kind == "local" else "/local"
                     return (
-                        "Модель вернула пустой ответ. Попробуйте /api или другой профиль через /model.",
+                        f"Модель вернула пустой ответ. Попробуйте {switch} или другой профиль через /model.",
                         False,
                     )
                 if TEST_CLAIM.search(claims):
