@@ -114,6 +114,17 @@ jobs:
         shell: bash
         run: |
           mount_dir="$(mktemp -d "$RUNNER_TEMP/chloe-dmg.XXXXXX")"
+          detach_chloe_image() {
+            # The packaged server can still be releasing the volume after its port closes.
+            local delay rc
+            for delay in 1 2 4 8 15; do
+              sleep "$delay"
+              rc=0
+              hdiutil detach "$mount_dir" || rc=$?
+              [[ "$rc" == 16 ]] || return "$rc"
+            done
+            return 16
+          }
           hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" desktop/src-tauri/target/release/bundle/dmg/Chloe_*.dmg
-          trap 'hdiutil detach "$mount_dir"' EXIT
+          trap detach_chloe_image EXIT
           python desktop/scripts/package_smoke.py "$mount_dir/Chloe.app"
