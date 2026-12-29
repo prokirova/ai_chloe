@@ -272,6 +272,21 @@ class TestResult:
         )
 
 
+def project_python(root, *, allow_project=True):
+    """A frozen Desktop runtime is not an interpreter for pytest or pylsp."""
+    venv = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if allow_project and venv.is_file():
+        return str(venv)
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    python = shutil.which("python" if os.name == "nt" else "python3")
+    if python and not allow_project and Path(python).resolve().is_relative_to(root.resolve()):
+        raise ValueError("Для навигации по коду нужен независимый от проекта Python с pylsp.")
+    if not python:
+        raise ValueError("Установите Python для проекта или создайте в нём .venv.")
+    return python
+
+
 def detect_tests(workspace):
     root = workspace.root
 
@@ -297,10 +312,7 @@ def detect_tests(workspace):
         return False
 
     def pytest_command():
-        python = sys.executable
-        venv = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        if venv.is_file():
-            python = str(venv)
+        python = project_python(root)
         return [python, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]
 
     if has_python_tests():

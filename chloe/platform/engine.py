@@ -29,17 +29,20 @@ class Engine:
         # Server-side web lookups use HTTP only.
         self.allowed = {name for name in self.allowed if not name.startswith("browser_")}
 
+    def validate_project(self, project):
+        if project not in self.roots:
+            raise PermissionError("Проект не разрешён при запуске сервера.")
+        try:
+            root = Workspace(project).root
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise PermissionError("Разрешённый каталог проекта недоступен. Проверьте путь.") from exc
+        if str(root) != project:
+            raise PermissionError("Путь к проекту изменился. Проверьте разрешённые каталоги.")
+
     def validate(self, session):
         project = session["project"]
         if project is not None:
-            if project not in self.roots:
-                raise PermissionError("Проект не разрешён при запуске сервера.")
-            try:
-                root = Workspace(project).root
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise PermissionError("Разрешённый каталог проекта недоступен. Проверьте путь.") from exc
-            if str(root) != project:
-                raise PermissionError("Путь к проекту изменился. Проверьте разрешённые каталоги.")
+            self.validate_project(project)
             if session["mode"] not in MODES:
                 raise ValueError("Недопустимый режим проекта.")
         elif session["mode"] != "chat":
@@ -67,8 +70,9 @@ class Engine:
                 if session["mode"] not in {"chat", "build"}:
                     raise PermissionError("Для расширений нужен режим chat или build.")
                 name = request["tool"]
-                with execution.operation("tool", name=name):
+                with execution.operation("tool", name=name) as status:
                     result = registry.invoke(name, request["arguments"], confirm)
+                    status.update(execution.evidence(result))
                 return result, True
             text = request["text"]
             literal = request.get("literal", False)

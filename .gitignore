@@ -1,5 +1,6 @@
 # .env
 .env
+desktop.env
 
 # venv
 .venv/
@@ -23,3 +24,13 @@ ROADMAP.md
 .stage3/
 .stage4/
 /models/*.gguf
+
+# Desktop
+/desktop/node_modules/
+/desktop/dist/
+/desktop/coverage/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+/desktop/src-tauri/runtime/
+/desktop/test-results/
+/desktop/playwright-report/

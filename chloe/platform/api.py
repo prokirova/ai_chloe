@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import Headers
 
 from .. import models, version
+from . import views
 from .auth import validate_token
 from .service import Platform
 from .store import Conflict, Missing, encode
@@ -44,12 +45,19 @@ class Settings(Body):
     extensions: list[Name] | None = Field(default=None, max_length=32)
 
 
+class Attachment(Body):
+    path: Annotated[str, Field(min_length=1, max_length=1024)]
+    revision: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+
+
 class Submit(Body):
     text: str | None = None
     literal: bool = False
     request_id: Name | None = None
     tool: Name | None = None
     arguments: dict | None = None
+    progress: bool = False
+    attachments: list[Attachment] = Field(default_factory=list, max_length=5)
 
 
 class Decision(Body):
@@ -108,7 +116,7 @@ class LocalOnly:
         await response(scope, receive, send)
 
 
-def _stream(service, *, sid=None, jid=None, after=0, last=None):
+def _stream(service, *, sid=None, jid=None, after=0, last=None, desktop=None):
     if last is not None:
         if not re.fullmatch("[0-9]{1,19}", last) or int(last) >= 2**63:
             raise ValueError("Некорректный Last-Event-ID.")
@@ -126,6 +134,10 @@ def _stream(service, *, sid=None, jid=None, after=0, last=None):
             if done or service.closing:
                 return
             if time.monotonic() - ping >= 10:
+                # A minimized WebView may throttle JS timers. Its native SSE
+                # subscription is still attached until the window goes away.
+                if desktop is not None:
+                    desktop.touch()
                 yield ": heartbeat\n\n"
                 ping = time.monotonic()
             if not batch:
@@ -138,7 +150,7 @@ def _stream(service, *, sid=None, jid=None, after=0, last=None):
     return EventStream(generate(), headers={"X-Accel-Buffering": "no"})
 
 
-def create_app(token, **options):
+def create_app(token, *, desktop=None, **options):
     """Create a server without starting workers until ASGI startup."""
     validate_token(token)
 
@@ -171,21 +183,26 @@ def create_app(token, **options):
 
     @app.get("/v1/health")
     def health():
+        if desktop is not None:
+            desktop.touch()
+            return {"status": "ok", "version": VERSION, "managed": True}
         return {"status": "ok", "version": VERSION}
+
+    if desktop is not None:
+        @app.post("/v1/desktop/stop")
+        def stop_desktop():
+            if not app.state.service.drain_if_idle():
+                raise Conflict("Сначала завершите задания и процессы проекта.")
+            desktop.stop()
+            return {"status": "stopping"}
 
     @app.get("/v1/models")
     def list_models():
-        return [
-            {
-                "name": k,
-                "provider": v.provider,
-                "model": v.model,
-                "ctx": v.ctx,
-                "predict": v.predict,
-                "think": v.think,
-            }
-            for k, v in models.profiles().items()
-        ]
+        return [views.model_info(k, v) for k, v in models.profiles().items()]
+
+    @app.get("/v1/models/status")
+    def model_status(model: Name):
+        return views.model_status(model)
 
     @app.get("/v1/projects")
     def projects():
@@ -233,17 +250,30 @@ def create_app(token, **options):
         service = app.state.service
         return service.engine.catalog(service.session(sid))
 
+    @app.get("/v1/sessions/{sid}/files")
+    def browse(sid: str, path: str = "", offset: Cursor = 0):
+        service = app.state.service
+        return views.browse(service.engine, service.session(sid), path, offset)
+
     @app.get("/v1/sessions/{sid}/jobs")
-    def jobs(sid: str, limit: Limit = 50):
-        return app.state.service.jobs(sid, limit)
+    def jobs(sid: str, limit: Limit = 50, before: str | None = None):
+        return app.state.service.jobs(sid, limit, before)
 
     @app.post("/v1/sessions/{sid}/jobs", status_code=202)
     def submit(sid: str, body: Submit):
         return app.state.service.submit(sid, **body.model_dump())
 
+    @app.get("/v1/jobs")
+    def open_jobs():
+        return app.state.service.open_jobs()
+
     @app.get("/v1/jobs/{jid}")
     def job(jid: str):
         return app.state.service.job(jid)
+
+    @app.get("/v1/jobs/{jid}/activity")
+    def activity(jid: str, after: Cursor = 0):
+        return app.state.service.activity(jid, after)
 
     @app.post("/v1/jobs/{jid}/pause")
     def pause(jid: str):
@@ -267,7 +297,7 @@ def create_app(token, **options):
 
     @app.get("/v1/sessions/{sid}/events", response_class=EventStream)
     async def session_events(sid: str, after: Cursor = 0, last_event_id: str | None = Header(None)):
-        return _stream(app.state.service, sid=sid, after=after, last=last_event_id)
+        return _stream(app.state.service, sid=sid, after=after, last=last_event_id, desktop=desktop)
 
     # LocalOnly authenticates before FastAPI parses a request body, so the
     # generated schema cannot infer this requirement from route dependencies.

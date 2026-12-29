@@ -18,6 +18,7 @@ from openai import (
     RateLimitError,
 )
 
+from . import execution
 from .config import LLM_PROVIDER, MODEL, PROVIDERS, THINK
 from .local_server import server
 from .models import LOCAL_HOSTS
@@ -244,6 +245,27 @@ def _ollama_recovery(messages, exc):
     return transcript
 
 
+def _ollama_complete(request):
+    preview = execution.preview()
+    if not preview:
+        return ollama.chat(**request)
+    text, calls = [], []
+    with ollama.Client(follow_redirects=False, trust_env=False, timeout=180) as client:
+        for part in client.chat(**request, stream=True):
+            message = part.message
+            calls.extend(message.tool_calls or [])
+            if message.content:
+                text.append(message.content)
+                if not calls:
+                    preview(message.content)
+            if part.done:
+                return SimpleNamespace(
+                    message=SimpleNamespace(content="".join(text), tool_calls=calls),
+                    done_reason=part.done_reason,
+                )
+    raise ModelError("Неполный ответ Ollama. Вызовы не выполнены.")
+
+
 def _chat_ollama(messages, tools, options, profile=None):
     request = {
         "model": profile.model if profile else MODEL,
@@ -255,14 +277,14 @@ def _chat_ollama(messages, tools, options, profile=None):
     }
 
     try:
-        response = ollama.chat(**request)
+        response = _ollama_complete(request)
     except ResponseError as exc:
         transcript = _ollama_recovery(messages, exc)
         if transcript is None:
             raise
 
         print("[LLM] Recovering from malformed Ollama tool call", flush=True)
-        response = ollama.chat(**{**request, "messages": transcript, "tools": None})
+        response = _ollama_complete({**request, "messages": transcript, "tools": None})
 
         if response.message.tool_calls or not (response.message.content or "").strip():
             raise
@@ -334,12 +356,14 @@ def _complete_zai(create, request):
             time.sleep(wait)
 
 
-def _local_stream(create, request, turn):
-    """Read local inference incrementally, releasing no calls until a complete finish event."""
+def _local_stream(create, request, turn, provider="llama"):
+    """Read OpenAI-compatible inference, releasing no calls until a complete finish event."""
     text = []
     parts = {}
     finish = None
-    stream = create(**request, stream=True)
+    preview = execution.preview()
+    request = dict(request, stream=True)
+    stream = _complete_zai(create, request) if provider == "zai" else create(**request)
     try:
         for chunk in stream:
             if not chunk.choices:
@@ -348,6 +372,8 @@ def _local_stream(create, request, turn):
             delta = choice.delta
             if delta and delta.content:
                 text.append(delta.content)
+                if preview and not parts:
+                    preview(delta.content)
             for call in getattr(delta, "tool_calls", None) or ():
                 if not isinstance(call.index, int) or not 0 <= call.index < 64:
                     raise ValueError("Неверный индекс функции в потоке.")
@@ -366,9 +392,9 @@ def _local_stream(create, request, turn):
     finally:
         stream.close()
     if finish not in {"stop", "tool_calls", "length"} or set(parts) != set(range(len(parts))):
-        raise ValueError("Получен неполный ответ llama.cpp. Вызовы не выполнены.")
+        raise ValueError(f"Получен неполный ответ {provider}. Вызовы не выполнены.")
     raw = SimpleNamespace(content="".join(text), tool_calls=[parts[i] for i in range(len(parts))])
-    return _response(raw, turn, "llama", finish == "length")
+    return _response(raw, turn, provider, finish == "length")
 
 
 def _chat_openai_compatible(messages, tools, options, profile=None):
@@ -450,9 +476,9 @@ def _chat_openai_compatible(messages, tools, options, profile=None):
         request["tools"] = tools
 
     create = client.chat.completions.create
-    if profile and profile.gguf and options.get("stream_local"):
-        return _local_stream(create, request, len(messages))
     try:
+        if execution.preview() or (profile and profile.gguf and options.get("stream_local")):
+            return _local_stream(create, request, len(messages), provider)
         response = _complete_zai(create, request) if provider == "zai" else create(**request)
     except (APIStatusError, APIConnectionError) as exc:
         if provider == "llama":

@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from .. import config, execution, memory
+from .. import config, execution, memory, models
+from . import views
 from .engine import Engine, session_key
 from .store import FINAL, Conflict, Store, encode
 
@@ -23,6 +24,9 @@ class Running:
     stop: threading.Event = field(default_factory=threading.Event)
     approval: dict | None = None
     decision: bool | None = None
+    preview: str = ""
+    preview_at: float = 0
+    previewing: bool = False
 
 
 class Platform:
@@ -47,6 +51,7 @@ class Platform:
         self.approval_timeout = approval_timeout
         self.max_queue = max_queue
         self.closing = False
+        self.draining = False
         self._model_slot = threading.Semaphore(1)
         self._threads = [
             threading.Thread(target=self._worker, daemon=True, name=f"chloe-{i}") for i in range(workers)
@@ -63,7 +68,7 @@ class Platform:
     @contextmanager
     def _write(self):
         with self.changed:
-            if self.closing:
+            if self.closing or self.draining:
                 raise Conflict("Сервер завершает работу.")
             with self.db:
                 yield
@@ -115,12 +120,22 @@ class Platform:
             if not changes or changes.keys() - {"title", "mode", "model", "extensions"}:
                 raise ValueError("Недопустимые настройки сессии.")
             session = self._idle(sid)
+            previous = session["model"]
             session.update(changes)
             session["extensions"] = list(dict.fromkeys(session["extensions"]))
             self.engine.validate(session)
             project = self.engine.open_projects.get(sid)
             if project:
                 project.set_mode(session["mode"])
+            if previous != session["model"]:
+                # PATCH, /local and /api share the same per-session preferences.
+                choices = []
+                for key in (previous, session["model"]):
+                    try:
+                        choices.append((models.resolve(key).kind, key))
+                    except ValueError:
+                        continue
+                memory.model(session_key(session), session["model"], choices=choices)
             self._save_settings(session, changes)
             return session
 
@@ -147,9 +162,10 @@ class Platform:
         with self.changed:
             return memory.history(session_key(self.store.session(sid)), limit, before)
 
-    def submit(self, sid, *, text=None, tool=None, arguments=None, literal=False, request_id=None):
+    def submit(self, sid, *, text=None, tool=None, arguments=None, literal=False, request_id=None,
+               attachments=None, progress=False):
         if tool is not None:
-            if text is not None or literal or not isinstance(arguments, dict):
+            if text is not None or literal or attachments or not isinstance(arguments, dict):
                 raise ValueError("Для вызова расширения укажите tool и arguments.")
             request = {"tool": tool, "arguments": arguments}
         else:
@@ -158,6 +174,11 @@ class Platform:
             if not literal and text.strip().split(maxsplit=1)[0].lower() in {"/new", "/discard", "/resume"}:
                 raise ValueError("Используйте управление сессией и заданиями API.")
             request = {"text": text, "literal": literal}
+            if attachments:
+                # File names and contents must never become slash commands.
+                request.update(attachments=attachments, literal=True)
+        if progress:
+            request["progress"] = True
         encoded = encode(request)
         if len(encoded.encode()) > 128000:
             raise ValueError("Слишком большой запрос.")
@@ -195,23 +216,66 @@ class Platform:
         request = json.loads(data.pop("request"))
         data["tool"] = request.get("tool")
         data["text"] = request.get("text")
+        data["attachments"] = [item["path"] for item in request.get("attachments", [])]
         live = self.running.get(row["id"])
         data["approval"] = live.approval.copy() if live and live.approval else None
+        data["preview"] = live.preview if live and live.previewing else ""
         return data
 
     def job(self, jid):
         with self.changed:
             return self._view(self.store.job(jid))
 
-    def jobs(self, sid, limit=50):
+    def jobs(self, sid, limit=50, before=None):
         with self.changed:
             self.store.session(sid)
+            cursor = ""
+            params = [sid]
+            if before:
+                if self.store.job(before)["session_id"] != sid:
+                    raise ValueError("Задание относится к другой сессии.")
+                cursor = " AND (created,rowid)<(SELECT created,rowid FROM jobs WHERE id=?)"
+                params.append(before)
             return [
                 self._view(row)
                 for row in self.db.execute(
-                    "SELECT * FROM jobs WHERE session_id=? ORDER BY created DESC LIMIT ?", (sid, limit)
+                    "SELECT * FROM jobs WHERE session_id=?" + cursor + " ORDER BY created DESC,rowid DESC LIMIT ?",
+                    (*params, limit),
                 )
             ]
+
+    def open_jobs(self):
+        with self.changed:
+            return [dict(row) for row in self.db.execute(
+                "SELECT id,session_id,status,updated FROM jobs WHERE status NOT IN "
+                "('succeeded','failed','cancelled') ORDER BY updated DESC"
+            )]
+
+    def drain_if_idle(self):
+        """Only for the optional Desktop-owned server. Lock out new submissions atomically."""
+        with self.changed:
+            if self.running or self.db.execute("SELECT 1 FROM jobs WHERE status='queued'").fetchone():
+                return False
+            if any(proc.process.poll() is None for project in self.engine.open_projects.values()
+                   for proc in project.terminals.sessions.values()):
+                return False
+            self.draining = True
+            return True
+
+    def activity(self, jid, after=0):
+        """Replay a page with opt-in tool evidence, separate from the metadata-only SSE channel."""
+        with self.changed:
+            job = self.store.job(jid)
+            events = self.store.events(job["session_id"], jid, after)
+            if events:
+                outputs = {row["event_id"]: dict(row) for row in self.db.execute(
+                    "SELECT o.* FROM job_outputs o JOIN events e ON e.id=o.event_id "
+                    "WHERE e.job_id=? AND e.id>? AND e.id<=?", (jid, after, events[-1]["id"])
+                )}
+                for event in events:
+                    if output := outputs.get(event["id"]):
+                        event["output"] = output
+            return events
 
     def events(self, *, sid=None, jid=None, after=0):
         with self.changed:
@@ -221,7 +285,7 @@ class Platform:
             else:
                 self.store.session(sid)
             batch = self.store.events(sid, jid, after)
-            done = self.closing or bool(jid and job["status"] in FINAL and len(batch) < 100)
+            done = self.closing or self.draining or bool(jid and job["status"] in FINAL and len(batch) < 100)
             return batch, done
 
     def decide(self, jid, approval_id, allow):
@@ -290,9 +354,16 @@ class Platform:
             live = self.running[jid]
             execution.check()
             job = self.store.job(jid)
+            attachments = json.loads(job["request"]).get("attachments")
+            details = execution.approval_details().copy()
+            if attachments and details.get("kind") == "cloud":
+                root = Path(live.session["project"] or config.WORKDIR)
+                details["paths"] = [str(root / item["path"]) for item in attachments]
+                question += "\n" + "\n".join(item["path"] for item in attachments)
             if len(question) > 160000:
                 raise ValueError("Запрос подтверждения слишком большой. Разбейте задачу.")
             live.approval = {
+                **details,
                 "id": uuid4().hex,
                 "question": question,
                 "expires": time.time() + self.approval_timeout,
@@ -315,9 +386,30 @@ class Platform:
 
     def _publish(self, job, kind, data):
         with self.changed, self.db:
+            live = self.running.get(job["id"])
+            if kind == "model.progress":
+                # Inference may outlive cancellation, the job or even the store.
+                if not live or live.stop.is_set() or not live.previewing:
+                    return
+                live.preview = (live.preview + data["text"])[:32000]
+                now = time.monotonic()
+                if now - live.preview_at < 0.18:
+                    return
+                live.preview_at = now
+                data = {"length": len(live.preview)}
+            elif kind in {"model.started", "model.finished"}:
+                live.previewing = kind == "model.started"
+                live.preview = ""
+                live.preview_at = 0
             if kind == "turn.started":
                 self.db.execute("UPDATE jobs SET task_id=? WHERE id=?", (data["task_id"], job["id"]))
-            self.store.event(job["session_id"], kind, data, job["id"])
+            output, path = data.pop("_output", None), data.pop("_path", None)
+            event_id = self.store.event(job["session_id"], kind, data, job["id"])
+            if output is not None:
+                self.db.execute("INSERT INTO job_outputs VALUES(?,?,?,?)", (
+                    event_id, memory.clean(output[:12000]), memory.clean(path) if path else None,
+                    len(output) > 12000,
+                ))
 
     def _predict(self, call, stop):
         # A synchronous model server can keep generating after cancellation.
@@ -379,14 +471,17 @@ class Platform:
             job, live = work
             jid = job["id"]
             before = {k: live.session[k] for k in ("mode", "model")}
+            request = json.loads(job["request"])
             turn = execution.Execution(
-                live.stop, lambda kind, fields: self._publish(job, kind, fields), self._predict, jid
+                live.stop, lambda kind, fields, row=job: self._publish(row, kind, fields), self._predict, jid,
+                progress=request.get("progress", False),
             )
             try:
                 with execution.attached(turn):
+                    turn.references = views.references(self.engine, live.session, request.get("attachments"))
                     answer, ok = self.engine.run(
                         live.session,
-                        json.loads(job["request"]),
+                        request,
                         job["task_id"],
                         lambda question: self._confirm(jid, question),
                     )

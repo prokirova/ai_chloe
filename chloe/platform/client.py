@@ -18,12 +18,16 @@ class ChloeError(RuntimeError):
     """Local client error safe to display without echoing HTTP bodies or credentials."""
 
 
+def loopback(port):
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Недопустимый порт.")
+    return f"http://127.0.0.1:{port}/v1/"
+
+
 class Client:
     def __init__(self, port=8765, token=None, *, transport=None):
-        if not 1 <= port <= 65535:
-            raise ValueError("Недопустимый порт.")
         self.http = httpx.Client(
-            base_url=f"http://127.0.0.1:{port}/v1/",
+            base_url=loopback(port),
             headers={"Authorization": "Bearer " + validate_token(token or credential())},
             trust_env=False,
             follow_redirects=False,

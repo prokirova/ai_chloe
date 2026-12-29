@@ -19,9 +19,13 @@ class Execution:
     publish: Callable
     inference: Callable
     job_id: str | None = None
+    progress: bool = False
+    references: str = ""
 
 
 _current = ContextVar("execution", default=None)
+_preview = ContextVar("preview", default=None)
+_approval = ContextVar("approval", default=None)
 _timing = ContextVar("timing", default=None)
 
 
@@ -116,6 +120,37 @@ def emit(event, **fields):
         current.publish(event, fields)
 
 
+def evidence(output, path=None):
+    """Keep arguments and results out of the public event log."""
+    current = _current.get()
+    if not current or not current.progress:
+        return {}
+    return {"_output": str(output), "_path": path if isinstance(path, str) else None}
+
+
+def preview():
+    """Only explicit streaming jobs get a text sink. Never publish reasoning or tool calls."""
+    return _preview.get()
+
+
+def references():
+    current = _current.get()
+    return current.references if current else ""
+
+
+def approval_details():
+    return _approval.get() or {}
+
+
+def ask(confirm, question, kind, **details):
+    """Supply the native UI with typed consent details without parsing translated text."""
+    token = _approval.set(dict(kind=kind, **details))
+    try:
+        return confirm(question)
+    finally:
+        _approval.reset(token)
+
+
 @contextmanager
 def operation(kind, **fields):
     """Pair start and finish events even on refusal, cancellation or an exception."""
@@ -136,7 +171,22 @@ def predict(backend, *args, **kwargs):
     with operation("model") as status:
         if not current:
             return backend(*args, **kwargs)
-        result = current.inference(lambda: backend(*args, **kwargs), current.stop)
+        def invoke():
+            if not current.progress:
+                return backend(*args, **kwargs)
+
+            def receive(text):
+                if current.stop.is_set():
+                    raise Stopped
+                current.publish("model.progress", {"text": text})
+
+            token = _preview.set(receive)
+            try:
+                return backend(*args, **kwargs)
+            finally:
+                _preview.reset(token)
+
+        result = current.inference(invoke, current.stop)
         check()
         status["calls"] = len(getattr(result[0], "tool_calls", None) or [])
         return result

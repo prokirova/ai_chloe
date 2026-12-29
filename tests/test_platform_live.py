@@ -1,5 +1,6 @@
 """Exercise the real transport and clients. Set CHLOE_TEST_LLAMA to the exact local model ID for inference."""
 
+import asyncio
 import json
 import os
 import socket
@@ -12,6 +13,7 @@ import httpx
 import pytest
 
 from chloe.platform.client import Client
+from chloe.platform.desktop import Bridge, Failure
 from chloe.platform.telegram import TelegramClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +98,32 @@ def test_cli_and_telegram(server):
     assert str(project) in telegram.dispatch("/project", 100, "text", None)
     assert "92746" in telegram.dispatch("/read app.py", 100, "text", None)
     assert sid != telegram.session()
+
+
+def test_desktop_connects_to_cli_server_without_owning_it(server, monkeypatch):
+    client, project, cli = server
+    sid = client.create(project=project, mode="review")["id"]
+    monkeypatch.setenv("CHLOE_API_TOKEN", client.http.headers["Authorization"].split()[1])
+
+    async def attach():
+        bridge = Bridge(client.http.base_url.port, lambda _: None)
+        try:
+            data = await bridge.dispatch("connect", {"start": True})
+            assert not data["managed"] and bridge.process is None
+            assert sid in [row["id"] for row in data["sessions"]]
+            assert str(project) in data["projects"]
+            with pytest.raises(Failure, match="external"):
+                await bridge.dispatch("stopServer", {})
+            return await bridge.dispatch("submit", {
+                "sid": sid, "text": "/read app.py", "request_id": os.urandom(16).hex(),
+            })
+        finally:
+            await bridge.close()
+
+    job = asyncio.run(attach())
+    assert "92746" in cli("--follow", job["id"])
+    assert client.request("GET", "health")["status"] == "ok"
+    assert len(client.request("GET", f"sessions/{sid}/jobs")) == 1
 
 
 def test_mcp_over_sse(server):
@@ -187,7 +215,7 @@ def test_live_session_events_cross_page_and_reconnect(server):
 
 
 def test_detach_and_approve_with_another_client(server):
-    client, project, _ = server
+    client, _, _ = server
     sid = client.create(extensions=["word_count"])["id"]
     job = client.submit(sid, '/tool word_count {"text": "one two"}', request_id="client-disconnect")
     with client.http.stream("GET", f"jobs/{job['id']}/events", timeout=5) as stream:

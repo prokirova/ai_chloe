@@ -475,7 +475,8 @@ class CodingRun:
         messages = [{"role": "system", "content": ""}]
         if not self.child and needs_history(self.goal):
             messages += memory.recent(self.project.session, n=6, before=self.number)
-        messages.append({"role": "user", "content": self._seed() + "\n\nUser task:\n" + self.goal})
+        references = "" if self.child else execution.references()
+        messages.append({"role": "user", "content": self._seed() + "\n\nUser task:\n" + references + self.goal})
         nudges = 0
         blocked = False
         readonly = self.mode in {"review", "plan"}
@@ -568,6 +569,7 @@ class CodingRun:
                             performed = True
                             with execution.operation("tool", name=fn.name, child=self.child) as status:
                                 result = self.perform(fn.name, fn.arguments)
+                                status.update(execution.evidence(result, fn.arguments.get("path")))
                                 if fn.name == "run_tests" and self.last_test:
                                     status["ok"] = self.last_test.ok
                             if fn.name == "read_code":

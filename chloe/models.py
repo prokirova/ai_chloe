@@ -76,7 +76,10 @@ class Profile:
         ):
             raise ValueError("Проверьте адрес провайдера. Укажите ключ отдельно от URL.")
         if endpoint.hostname in LOCAL_HOSTS:
-            return None
+            if self.provider == "ollama" and self.model.casefold().endswith((":cloud", "-cloud")):
+                return "ollama.com"
+            # API profiles may use a local forwarder. They still require consent.
+            return None if self.provider in {"llama", "ollama"} else endpoint.hostname
         if self.provider not in {"ollama", "llama"} and endpoint.scheme != "https":
             raise ValueError("Для внешнего API нужен адрес HTTPS.")
         return endpoint.hostname

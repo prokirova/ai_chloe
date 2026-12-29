@@ -62,6 +62,10 @@ class Store:
                 CREATE INDEX IF NOT EXISTS by_status ON jobs(status,created);
                 CREATE INDEX IF NOT EXISTS session_events ON events(session_id,id);
                 CREATE INDEX IF NOT EXISTS job_events ON events(job_id,id);
+                CREATE TABLE IF NOT EXISTS job_outputs(
+                    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                    output TEXT NOT NULL, path TEXT, truncated INTEGER NOT NULL
+                );
             """)
             with self.db:
                 for row in self.db.execute(
@@ -95,10 +99,10 @@ class Store:
         return row
 
     def event(self, sid, kind, data, jid=None):
-        self.db.execute(
+        return self.db.execute(
             "INSERT INTO events(session_id,job_id,type,time,data) VALUES(?,?,?,?,?)",
             (sid, jid, kind, time.time(), encode(data)),
-        )
+        ).lastrowid
 
     def transition(self, job, status, result=None, **fields):
         self.db.execute(

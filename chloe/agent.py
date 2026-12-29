@@ -785,8 +785,10 @@ class Agent:
                 host = (profile or models.resolve("ollama")).check_settings()
                 if host and not (
                     confirm
-                    and confirm(
-                        f"Передать запрос, историю чата, факты и результаты инструментов на {host} для этого задания?"
+                    and execution.ask(
+                        confirm,
+                        f"Передать запрос, историю чата, факты и результаты инструментов на {host} для этого задания?",
+                        "cloud", host=host,
                     )
                     is True
                 ):
@@ -872,6 +874,7 @@ class Agent:
                 result = self.tools.write_table(request.path, inventory.COLUMNS, rows)
                 operation = classify(result)
                 status["ok"] = operation[0] == "table"
+                status.update(execution.evidence(result, request.path))
                 self.operations.append(("write_table", request.path, status["ok"]))
             summary = f"Строк с данными — {len(rows)}."
             if excluded:
@@ -981,7 +984,7 @@ class Agent:
         messages = [
             {"role": "system", "content": system_prompt},
             *history,
-            {"role": "user", "content": text},
+            {"role": "user", "content": execution.references() + text},
         ]
 
         # User-supplied text can start with the marker used by synthetic control messages.
@@ -2043,7 +2046,8 @@ class Agent:
 
                     self.operations.append((name, identity.get("path"), not failed))
                     if performed:
-                        execution.emit("tool.finished", name=name, ok=not failed)
+                        execution.emit("tool.finished", name=name, ok=not failed,
+                                       **execution.evidence(out, identity.get("path")))
                     else:
                         execution.emit("tool.skipped", name=name)
 

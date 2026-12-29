@@ -5,14 +5,13 @@ import importlib
 import os
 import re
 import subprocess
-import sys
 import threading
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from .processes import environment, stop_process
+from .processes import environment, project_python, stop_process
 from .workspace import shorten
 
 GRAMMARS = {
@@ -198,8 +197,11 @@ def lsp(workspace, action, path, line, column):
     if not (1 <= line <= len(lines) and 1 <= column <= len(lines[line - 1]) + 1):
         raise ValueError("Строка и столбец должны указывать на текст, начиная с 1.")
     uri = workspace.path(path).as_uri()
+    # Code navigation is read-only. Only explicitly approved tests may run
+    # the project's own virtual environment, never a background LSP lookup.
+    python = project_python(workspace.root, allow_project=False)
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-B", "-m", "pylsp"],
+        [python, "-I", "-B", "-m", "pylsp"],
         cwd=workspace.root,
         env=environment(),
         stdin=subprocess.PIPE,

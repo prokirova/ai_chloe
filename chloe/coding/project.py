@@ -93,9 +93,9 @@ class Project:
         if self.mode not in modes:
             raise PermissionError(f"Режим {self.mode} запрещает операцию. Доступно в {'/'.join(modes)}.")
 
-    def approve(self, question):
+    def approve(self, question, kind="action", **details):
         execution.check()
-        if not self.confirm(question):
+        if not execution.ask(self.confirm, question, kind, **details):
             raise Declined("Операция отклонена.")
         execution.check()
 
@@ -105,7 +105,8 @@ class Project:
         profile = models.resolve(self.model)
         if host := profile.remote_host:
             self.approve(
-                f"Передать запрос, контекст проекта и результаты инструментов на {host} для этого задания?"
+                f"Передать запрос, контекст проекта и результаты инструментов на {host} для этого задания?",
+                "cloud", host=host,
             )
         return validate_profile(profile)
 
@@ -113,7 +114,8 @@ class Project:
         self.require("build")
         if not self.apply:
             preview = "".join(item.diff() for item in changes)
-            self.approve(f"{preview}\nПрименить эти изменения в {self.workspace.root}?")
+            self.approve(f"{preview}\nПрименить эти изменения в {self.workspace.root}?", "patch", preview=preview,
+                         paths=[str(self.workspace.path(item.path)) for item in changes])
         if rules is not None and any(self.workspace.rules(path) != known for path, known in rules.items()):
             raise ValueError("За время подтверждения изменились AGENTS.md. Прочтите правила заново.")
         execution.check()
@@ -128,19 +130,22 @@ class Project:
             raise ValueError("Тесты не определены. Задайте команду через /testcmd.")
         if not self.allow_tests or custom:
             self.approve(
-                f"Запустить тесты с правами пользователя в {self.workspace.root}?\n{shlex.join(argv)}"
+                f"Запустить тесты с правами пользователя в {self.workspace.root}?\n{shlex.join(argv)}",
+                "tests", paths=[str(self.workspace.root)], preview=shlex.join(argv),
             )
         self.notify("Тесты · " + shlex.join(argv))
         with execution.operation("tests") as status:
             result = run_tests(self.workspace.root, argv, self.timeout)
             status.update(ok=result.ok, code=result.code, seconds=result.seconds)
+            status.update(execution.evidence(result.report()))
             return result
 
     def terminal(self, action, name="", value=""):
         self.require("build")
         if action in ("start", "send", "stop"):
             self.approve(
-                f"Терминал {name} · {action} · {self.workspace.root}\n{value}\nРазрешить с правами пользователя?"
+                f"Терминал {name} · {action} · {self.workspace.root}\n{value}\nРазрешить с правами пользователя?",
+                "command", paths=[str(self.workspace.root)], preview=f"/{action} {name}\n{value}",
             )
         return self.terminals.execute(action, name, value)
 
@@ -238,7 +243,11 @@ class Project:
             self.require("build")
 
             def preview(n, changes):
-                return self.confirm("".join(c.diff() for c in changes) + f"\nВосстановить снимок #{n}?")
+                diff = "".join(c.diff() for c in changes)
+                return execution.ask(
+                    self.confirm, diff + f"\nВосстановить снимок #{n}?", "restore",
+                    preview=diff, checkpoint=n, paths=[str(ws.path(c.path)) for c in changes],
+                )
 
             n = self.store.restore(number(arg) if arg else None, confirm=preview)
             return f"Восстановлен снимок #{n}."
