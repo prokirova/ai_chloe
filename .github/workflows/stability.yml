@@ -109,3 +109,11 @@ jobs:
         run: |
           test -x "$CHLOE_TEST_RUNTIME"
           python -m pytest -q tests/test_desktop_transport.py
+      - name: Start and close the packaged window from the macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/chloe-dmg.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" desktop/src-tauri/target/release/bundle/dmg/Chloe_*.dmg
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          python desktop/scripts/package_smoke.py "$mount_dir/Chloe.app"

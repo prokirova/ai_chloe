@@ -2,6 +2,7 @@ import {
   createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore,
   type ButtonHTMLAttributes, type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { AlertCircle, Check, Copy, ExternalLink, X } from "lucide-react";
 import { type Issue, type ModelState, type Status } from "./api";
 import { Desktop } from "./controller";
@@ -88,19 +89,21 @@ export function CopyButton({ text }: { text: string }) {
 export function Link({ url, children }: { url?: string; children: ReactNode }) {
   const desk = useDesktop();
   const { t } = useLocale();
-  const [show, set] = useState(false);
+  const [host, setHost] = useState<Element | null>(null);
   if (!url || !/^https?:\/\//i.test(url)) return <span>{children}</span>;
+  const close = () => setHost(null);
   return <>
-    <button className="inline-link" title={url} onClick={() => set(true)}>{children}<ExternalLink /></button>
-    {show && <Modal title={t.externalLink} close={() => set(false)}>
+    <button className="inline-link" title={url} aria-haspopup="dialog"
+      onClick={e => setHost(e.currentTarget.closest(".shell") ?? document.body)}>{children}<ExternalLink /></button>
+    {host && createPortal(<Modal title={t.externalLink} close={close}>
       <p>{t.linkNotice}</p><pre dir="ltr">{url}</pre>
       <footer>
-        <button className="secondary" onClick={() => set(false)}>{t.cancel}</button>
+        <button className="secondary" onClick={close}>{t.cancel}</button>
         <button className="primary" onClick={async () => {
           try { await desk.port.open(url); } catch (error) { desk.report(error); }
-          set(false);
+          close();
         }}>{t.visit}</button>
       </footer>
-    </Modal>}
+    </Modal>, host)}
   </>;
 }

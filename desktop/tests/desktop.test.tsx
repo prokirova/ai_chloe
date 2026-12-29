@@ -97,9 +97,16 @@ describe("Desktop", () => {
     expect(document.querySelector("img[src^=http]")).toBeNull();
     expect(document.querySelector("a[href]")).toBeNull();
     await user.click(button("docs"));
+    const dialog = screen.getByRole("dialog", { name: "Открыть в браузере?" });
+    expect(dialog.closest(".markdown")).toBeNull();
+    expect(dialog).toHaveTextContent("https://example.org/");
+    await user.click(within(dialog).getByRole("button", { name: "Отменить" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(open).not.toHaveBeenCalled();
+    await user.click(button("docs"));
     await user.click(button("Открыть"));
     await waitFor(() => expect(open).toHaveBeenCalledWith("https://example.org/"));
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("formats dates, numbers and plural categories by UI language", () => {
