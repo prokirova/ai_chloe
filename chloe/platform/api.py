@@ -156,7 +156,7 @@ def create_app(token, *, desktop=None, **options):
 
     @asynccontextmanager
     async def lifespan(app):
-        with Platform(**options) as service:
+        with Platform(managed=desktop is not None, **options) as service:
             app.state.service = service
             yield
 
@@ -185,7 +185,8 @@ def create_app(token, *, desktop=None, **options):
     def health():
         if desktop is not None:
             desktop.touch()
-            return {"status": "ok", "version": VERSION, "managed": True}
+            return {"status": "ok", "version": VERSION, "managed": True,
+                    "canPickProject": desktop.can_pick_project}
         return {"status": "ok", "version": VERSION}
 
     if desktop is not None:
@@ -206,7 +207,13 @@ def create_app(token, *, desktop=None, **options):
 
     @app.get("/v1/projects")
     def projects():
-        return sorted(app.state.service.engine.roots)
+        engine = app.state.service.engine
+        if desktop is not None:
+            # Reload only locally recorded choices. No HTTP parameter can add a root.
+            from .desktop_projects import projects as desktop_projects
+
+            engine.roots = desktop_projects()
+        return sorted(engine.roots)
 
     @app.get("/v1/tools")
     def tools(mode: Mode = "chat"):

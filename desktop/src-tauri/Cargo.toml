@@ -14,6 +14,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["sync", "time"] }
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+rfd = { version = "0.15", default-features = false }
+
 [profile.release]
 strip = true
 opt-level = "s"

@@ -37,13 +37,14 @@ class Platform:
         projects=(),
         registry=None,
         groups=(),
+        managed=False,
         workers=4,
         approval_timeout=300,
         max_queue=128,
     ):
         if not 1 <= workers <= 16 or approval_timeout <= 0 or max_queue < 1:
             raise ValueError("Проверьте число обработчиков, размер очереди и время подтверждения.")
-        self.engine = Engine(projects, registry, groups)
+        self.engine = Engine(projects, registry, groups, managed=managed)
         self.store = Store(path or config.HOME / "platform.sqlite3")
         self.db = self.store.db
         self.changed = threading.Condition()

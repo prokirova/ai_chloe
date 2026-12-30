@@ -88,6 +88,7 @@ export interface Connection extends Overview {
   port: number;
   version: string;
   managed: boolean;
+  canPickProject: boolean;
 }
 export interface Entry {
   name: string;
@@ -123,6 +124,7 @@ type Responses = {
   stopServer: { status: "stopping" };
   overview: Overview;
   profile: Profile;
+  pickProject: { project: string; projects: string[] } | null;
   create: Session;
   update: Session;
   jobs: Job[];

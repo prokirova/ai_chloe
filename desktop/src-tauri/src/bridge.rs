@@ -17,6 +17,7 @@ pub enum Operation {
     StopServer,
     Overview,
     Profile,
+    PickProject,
     Create,
     Update,
     Jobs,
@@ -159,6 +160,38 @@ fn spawn(app: AppHandle) -> Result<Pipe, Value> {
     Ok(Pipe { writer, waiting })
 }
 
+fn check_input(op: Operation, data: &Value) -> Result<(), Value> {
+    let fields = data.as_object().ok_or_else(|| failure("invalid"))?;
+    if op == Operation::PickProject && !fields.is_empty() {
+        return Err(failure("invalid"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn pick_folder(app: &AppHandle) -> Result<Option<Value>, Value> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| failure("runtime"))?;
+    let chosen = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+    let Some(folder) = chosen else {
+        return Ok(None);
+    };
+    let path = folder
+        .path()
+        .to_str()
+        .ok_or_else(|| failure("projectFolder"))?;
+    Ok(Some(json!({ "path": path })))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn pick_folder(_app: &AppHandle) -> Result<Option<Value>, Value> {
+    Err(failure("projectFolder"))
+}
+
 #[tauri::command]
 pub async fn request(
     app: AppHandle,
@@ -166,9 +199,17 @@ pub async fn request(
     op: Operation,
     data: Value,
 ) -> Reply {
-    if !data.is_object() {
-        return Err(failure("invalid"));
-    }
+    check_input(op, &data)?;
+    // Only the native picker can introduce a new root. Cancellation sends
+    // nothing to the adapter. Time spent choosing doesn't use the IPC timeout.
+    let data = if op == Operation::PickProject {
+        match pick_folder(&app).await? {
+            Some(selection) => selection,
+            None => return Ok(Value::Null),
+        }
+    } else {
+        data
+    };
     let (tx, rx) = oneshot::channel();
     let (id, waiting) = {
         let mut state = state.0.lock().unwrap();
@@ -243,6 +284,18 @@ mod tests {
             serde_json::from_value::<Operation>(json!("stopServer")).unwrap(),
             Operation::StopServer
         );
+    }
+
+    #[test]
+    fn project_picker_cannot_receive_a_path_from_the_webview() {
+        assert!(check_input(Operation::PickProject, &json!({})).is_ok());
+        for data in [
+            json!({"path": "/"}),
+            json!({"project": "C:\\"}),
+            json!(null),
+        ] {
+            assert!(check_input(Operation::PickProject, &data).is_err());
+        }
     }
 
     #[test]

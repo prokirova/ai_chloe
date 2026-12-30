@@ -52,6 +52,13 @@ _NAMED = re.compile(
     r"(?P<plain>[\w./\\~-]+\.(?:txt|csv|xlsx|py|json|ya?ml|html|log|md)))"
     r"(?=$|[\s,.:;!?])"
 )
+
+
+def named_files(text):
+    """Only filenames literally supplied in this turn, in order of appearance."""
+    return list(dict.fromkeys(m["quoted"] or m["plain"] for m in _NAMED.finditer(text)))
+
+
 _SHEET = re.compile(r'(?i)\b(?:на\s+листе|лист|sheet)\s+(?:["«]([^"»\n]+)["»]|([a-zа-яё_][\w-]*))')
 _EXTRACT = re.compile(
     r"(?i)\b(?:только (?:сам )?(?:код|номер|идентификатор)|(?:код|номер|идентификатор) без "
@@ -640,7 +647,7 @@ class FileIntent:
             "",
             text,
         )
-        paths = {m["quoted"] or m["plain"] for m in _NAMED.finditer(text)}
+        paths = named_files(text)
         single = next(iter(paths)) if len(paths) == 1 else None
         sheet = cell = None
         if single and single.lower().endswith(".xlsx"):

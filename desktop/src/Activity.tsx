@@ -121,6 +121,14 @@ export function Activity() {
   const rows = steps(events);
   const scroll = useRef<HTMLOListElement>(null);
   useEffect(() => {
+    const media = desk.activityOverlay;
+    const collapse = () => {
+      if (media.matches && desk.snapshot().activity) desk.toggle();
+    };
+    media.addEventListener("change", collapse);
+    return () => media.removeEventListener("change", collapse);
+  }, [desk]);
+  useEffect(() => {
     const list = scroll.current;
     if (list && !list.querySelector("[open]")) list.scrollTop = list.scrollHeight;
   }, [rows.length, focus]);
@@ -139,7 +147,7 @@ export function Activity() {
         <Controls job={job} />
         {job.result && <button className="secondary full" onClick={() => {
           document.getElementById("job-" + job.id)?.scrollIntoView({ block: "center" });
-          if (window.matchMedia("(max-width: 1030px)").matches) desk.toggle();
+          if (desk.activityOverlay.matches) desk.toggle();
         }}>{t.chooseTask}<ChevronRight /></button>}
       </div>
     </>}

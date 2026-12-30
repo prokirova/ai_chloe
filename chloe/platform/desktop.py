@@ -67,6 +67,7 @@ class Bridge:
         self.watch = None
         self.subscription = None
         self.managed = False
+        self.can_pick_project = False
         self.auth = None
 
     async def close(self):
@@ -108,10 +109,13 @@ class Bridge:
             if not isinstance(health, dict) or health.get("status") != "ok":
                 raise Failure("wrongServer")
             self.managed = health.get("managed") is True
+            self.can_pick_project = (self.managed and health.get("canPickProject") is True
+                                     and not os.getenv("CHLOE_DESKTOP_PROJECTS"))
             projects, models, overview = await asyncio.gather(
                 self.http("projects"), self.http("models"), self.overview()
             )
             return dict(overview, port=self.port, managed=self.managed, version=health["version"],
+                        canPickProject=self.can_pick_project,
                         projects=projects, models=models)
 
     async def http(self, route, method="GET", body=None, **params):
@@ -204,6 +208,20 @@ class Bridge:
         if op == "profile":
             fields(data, "model")
             return await self.http("models/status", model=data["model"])
+        if op == "pickProject":
+            fields(data, "path")
+            if not self.can_pick_project or not self.auth:
+                raise Failure("external")
+            from .desktop_projects import remember_project
+
+            try:
+                project = remember_project(data["path"])
+            except (ValueError, OSError, RuntimeError):
+                raise Failure("projectFolder") from None
+            roots = await self.http("projects")
+            if project not in roots:
+                raise Failure("projectFolder")
+            return {"project": project, "projects": roots}
         if op == "create":
             fields(data, "title", "project", "model", "mode")
             return await self.http("sessions", "POST", data)

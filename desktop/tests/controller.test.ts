@@ -10,6 +10,23 @@ describe("SQLite reconciliation and SSE", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { desk?.dispose(); });
 
+  it("does not automatically overlay a narrow project window on submit or reconnect", async () => {
+    vi.mocked(window.matchMedia).mockReturnValueOnce(Object.assign(new EventTarget(), { matches: true }) as MediaQueryList);
+    const test = fixture();
+    test.connection.sessions[0].project = "/tmp/shop";
+    desk = test.desk;
+    await desk.connect();
+    await desk.submit("/test");
+    await tick();
+    expect(desk.snapshot().activity).toBe(false);
+    await desk.connect(false);
+    await tick();
+    expect(desk.snapshot().focus).toBe(job().id);
+    expect(desk.snapshot().activity).toBe(false);
+    desk.toggle();
+    expect(desk.snapshot().activity).toBe(true);
+  });
+
   it("restores the last committed event after an interrupted refresh without re-posting a job", async () => {
     const test = fixture();
     desk = test.desk;

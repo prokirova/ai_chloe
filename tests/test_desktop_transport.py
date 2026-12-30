@@ -84,6 +84,42 @@ def local_port():
         return sock.getsockname()[1]
 
 
+def test_native_project_selection_updates_running_server_and_preserves_settings(tmp_path):
+    base = tmp_path.resolve()
+    home, listed, chosen = base / "home", base / "listed", base / "Проект с пробелами"
+    for folder in (home, listed, chosen):
+        folder.mkdir()
+    (chosen / "пример.py").write_text("value = 7213\n", encoding="utf-8")
+    settings = home / "desktop.json"
+    previous = {"projects": [str(listed)], "unrelated": True}
+    settings.write_text(json.dumps(previous), encoding="utf-8")
+    env = dict(os.environ, CHLOE_HOME=str(home), CHLOE_WORKDIR=str(base / "work"),
+               CHLOE_DESKTOP_PORT=str(local_port()), CHLOE_API_TOKEN=uuid4().hex,
+               CHLOE_PROVIDER="ollama", PYTHON_DOTENV_DISABLED="1")
+    env.pop("CHLOE_DESKTOP_PROJECTS", None)
+    window = Window(env)
+    try:
+        initial = window.request("connect", start=True)
+        assert initial["canPickProject"] and initial["projects"] == [str(listed)]
+        window.request("create", project=str(chosen), error="http403")
+        for path in (str(home), "relative", str(chosen / "пример.py"), str(base / "missing")):
+            window.request("pickProject", path=path, error="projectFolder")
+        assert json.loads(settings.read_text("utf-8")) == previous
+        # This is the private native-to-adapter pipe. The renderer cannot send paths here.
+        for _ in range(2):
+            selection = window.request("pickProject", path=str(chosen))
+            assert selection == {"project": str(chosen), "projects": sorted([str(listed), str(chosen)])}
+        assert json.loads(settings.read_text("utf-8")) == dict(previous, selectedProjects=[str(chosen)])
+        session = window.request("create", project=str(chosen))
+        assert session["mode"] == "plan"
+        assert "7213" in window.request("files", sid=session["id"], path="пример.py")["content"]
+        window.request("create", project=str(base), error="http403")
+        window.request("files", sid=session["id"], path="../listed", error="http403")
+        window.request("stopServer")
+    finally:
+        window.close()
+
+
 def test_real_desktop_detach_resume_review_build_and_test(tmp_path):
     tmp_path = tmp_path.resolve()
     repo = tmp_path / "Проект с пробелами"
@@ -107,6 +143,8 @@ def test_real_desktop_detach_resume_review_build_and_test(tmp_path):
         window.request("connect", start=False, error="offline")
         overview = window.request("connect", start=True)
         assert overview["projects"] == [str(repo)] and overview["managed"]
+        assert not overview["canPickProject"]
+        window.request("pickProject", path=str(tmp_path), error="external")
         assert token not in str(overview)
         assert window.request("profile", model="llama")["state"] == "unavailable"
         window.request("create", project=str(tmp_path), error="http403")

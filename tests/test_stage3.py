@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from chloe import config, llm, memory, models, system, tools
+from chloe import config, llm, memory, models, system, tools, web_reader
 from chloe.agent import Agent
 from chloe.benchmark import summarize
 from chloe.reporting import attempted
@@ -164,6 +164,319 @@ def test_workspace_boundary(workspace):
         assert not (workspace.parent / "outside.txt").exists()
     finally:
         tools.workspace_only.reset(token)
+
+
+@pytest.fixture
+def desktop_chat(workspace, monkeypatch):
+    token = tools.workspace_only.set(True)
+    try:
+        yield Agent(managed=True, allowed_tools={"read_file", "list_dir", "web_search", "fetch_url",
+                                                "open_app", "list_apps"})
+    finally:
+        tools.workspace_only.reset(token)
+
+
+def test_desktop_refuses_outside_file_before_basename_substitution(desktop_chat, workspace, monkeypatch):
+    outside = workspace.parent / "договор.txt"
+    outside.write_text("outside")
+    (workspace / outside.name).write_text("inside")
+    calls = script(monkeypatch)
+    result = desktop_chat.run(f"Прочитай файл {outside}", "outside")
+    assert "Нет доступа" in result and str(workspace) in result
+    assert desktop_chat.exit_code and not calls
+
+
+def test_desktop_does_not_invent_an_empty_file_after_skipped_read(desktop_chat, monkeypatch):
+    seen = script(monkeypatch)
+    result = desktop_chat.run("Прочитай файл договор.txt", "skipped")
+    assert desktop_chat.exit_code and "не найдены" in result and "пустой" not in result and not seen
+
+
+def test_desktop_lists_actual_workspace_and_never_guesses(workspace, desktop_chat, monkeypatch):
+    seen = script(monkeypatch)
+    assert "пуста" in desktop_chat.run("Что в моей папке?", "inventory")
+    (workspace / "(empty)").touch()
+    assert "(empty)" in desktop_chat.run("Покажи файлы", "inventory")
+    (workspace / "записи.txt").write_text("PRIVATE")
+    result = desktop_chat.run("что в моей папке", "inventory")
+    assert str(workspace) in result and "записи.txt" in result and "PRIVATE" not in result
+    assert desktop_chat.trace == [("list_dir", True)]
+    monkeypatch.setattr(Path, "iterdir", lambda self: (_ for _ in ()).throw(PermissionError("denied")))
+    result = desktop_chat.run("покажи файлы в рабочей папке", "inventory")
+    assert desktop_chat.exit_code and "Нет доступа" in result and "пуста" not in result and not seen
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS installed application bundles")
+@pytest.mark.parametrize(("request_text", "name"), [
+    ("открой safari", "Safari"), ("открой заметки", "Notes"), ("Запусти КАЛЬКУЛЯТОР!", "Calculator"),
+    ("Открой Сообщения", "Messages"), ("Open Salesforce", "Salesforce"),
+])
+def test_desktop_direct_app_needs_no_second_prompt(desktop_chat, workspace, monkeypatch, request_text, name):
+    from chloe import apps
+
+    app = workspace / f"{name}.app"
+    app.mkdir()
+    calls = []
+    seen = script(monkeypatch)
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: {name: str(app)})
+    monkeypatch.setattr(apps, "_launch", calls.append)
+    reply = desktop_chat.run(request_text, "explicit-app", lambda q: pytest.fail(q))
+    assert name in reply and not desktop_chat.exit_code
+    assert calls == [str(app)] and desktop_chat.trace == [("open_app", True)] and not seen
+
+
+def test_desktop_direct_app_list_is_local_but_model_requests_still_ask(desktop_chat, workspace, monkeypatch):
+    from chloe import apps
+
+    app = workspace / "Editor.app"
+    app.mkdir()
+    seen = script(monkeypatch)
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: {"Editor": str(app)})
+    monkeypatch.setattr(apps, "_launch", lambda target: pytest.fail(target))
+    reply = desktop_chat.run("Покажи установленные приложения", "local-apps", lambda q: pytest.fail(q))
+    assert "Editor" in reply and not desktop_chat.exit_code and not seen
+    prompts = []
+    desktop_chat.tools.confirm = lambda q: prompts.append(q) or False
+    assert desktop_chat.tools.open_app(name="Editor", exact=True).startswith("User declined.")
+    assert desktop_chat.tools.list_apps().startswith("User declined.")
+    assert len(prompts) == 2 and str(app) in prompts[0]
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS installed application bundles")
+def test_desktop_partial_name_still_requires_confirmation(desktop_chat, workspace, monkeypatch):
+    from chloe import apps
+
+    app = workspace / "Notes.app"
+    app.mkdir()
+    seen = script(monkeypatch)
+    prompts, calls = [], []
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: {"Notes": str(app)})
+    monkeypatch.setattr(apps, "_launch", calls.append)
+    result = desktop_chat.run("открой Not", "notes", lambda q: prompts.append(q) or False)
+    assert not calls and desktop_chat.exit_code and "отменено" in result
+    result = desktop_chat.run("открой Not", "notes", lambda q: prompts.append(q) or True)
+    assert calls == [str(app)] and not desktop_chat.exit_code and "Notes" in result
+    assert len(prompts) == 2 and all(str(app) in q for q in prompts) and not seen
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS installed application bundles")
+def test_desktop_does_not_silently_launch_an_ambiguous_or_redirected_app(desktop_chat, workspace, monkeypatch):
+    from chloe import apps
+
+    script(monkeypatch)
+    app = workspace / "Editor.app"
+    app.mkdir()
+    other = workspace / "Editor Plus.app"
+    other.mkdir()
+    installed = {"Editor": str(app), "Editor Plus": str(other)}
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: installed)
+    monkeypatch.setattr(apps, "_launch", lambda target: pytest.fail(target))
+    reply = desktop_chat.run("открой Edit", "ambiguous", lambda q: pytest.fail(q))
+    assert desktop_chat.exit_code and "Editor Plus" in reply and "Editor" in reply
+    link = workspace / "Shortcut.app"
+    link.symlink_to(other)
+    installed["Shortcut"] = str(link)
+    prompts = []
+    desktop_chat.run("открой Shortcut", "shortcut", lambda q: prompts.append(q) or False)
+    assert desktop_chat.exit_code and len(prompts) == 1 and str(other) in prompts[0]
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS installed application bundles")
+def test_desktop_direct_launch_failure_is_not_success(desktop_chat, workspace, monkeypatch):
+    from chloe import apps
+
+    app = workspace / "Calendar.app"
+    app.mkdir()
+    monkeypatch.setattr(apps, "installed", lambda refresh=False: {"Calendar": str(app)})
+
+    def failed(target):
+        raise OSError("macOS отклонила запуск приложения.")
+
+    monkeypatch.setattr(apps, "_launch", failed)
+    result = desktop_chat.run("Открой календарь", "failed-app")
+    assert desktop_chat.exit_code and "macOS отклонила" in result and "Открыто приложение" not in result
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS scoped file reads")
+@pytest.mark.parametrize(("folder", "request_text"), [
+    ("Downloads", "прочитай файл «мой текст.txt» из Загрузок"),
+    ("Desktop", "покажи файл мой текст.txt на рабочем столе"),
+    ("Documents", "прочитай ~/Documents/мой текст.txt"),
+])
+def test_desktop_only_reads_the_approved_path(workspace, desktop_chat, monkeypatch, folder, request_text):
+    seen = script(monkeypatch)
+    selected = workspace.parent / folder / "мой текст.txt"
+    selected.parent.mkdir()
+    selected.write_text("outside")
+    (workspace / selected.name).write_text("inside")
+    prompts = []
+    for allow in (False, True, False):
+        result = desktop_chat.run(request_text, folder, lambda q: prompts.append(q) or allow)
+        assert ("outside" in result) == allow and "inside" not in result
+        assert bool(desktop_chat.exit_code) != allow
+    assert not seen and len(prompts) == 3 and all(str(selected) in q for q in prompts)
+    for action in (desktop_chat.tools.read_file, desktop_chat.tools.list_dir,
+                   lambda p: desktop_chat.tools.write_file(p, "new")):
+        with pytest.raises(PermissionError):
+            action(str(selected))
+    assert selected.read_text() == "outside"
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS scoped file reads")
+def test_selected_file_rejects_replacement_links_and_secrets(workspace, desktop_chat, monkeypatch):
+    script(monkeypatch)
+    parent = workspace.parent / "Documents"
+    parent.mkdir()
+    file = parent / "один.txt"
+    file.write_text("original")
+    other = parent / "другой.txt"
+    other.write_text("replacement")
+
+    def replace(question):
+        other.replace(file)
+        return True
+
+    result = desktop_chat.run(f"прочитай {file}", "replace", replace)
+    assert desktop_chat.exit_code and "изменился" in result and "replacement" not in result
+    other.symlink_to(file)
+    private = parent / ".env"
+    private.write_text("private")
+    for path in (other, private, parent / ".." / file.relative_to(parent.parent)):
+        result = desktop_chat.run(f"прочитай файл {path}", "blocked", lambda q: pytest.fail(q))
+        assert desktop_chat.exit_code and "Нет доступа" in result
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS scoped file reads")
+def test_desktop_analysis_reads_user_named_files_only_with_consent(workspace, desktop_chat, monkeypatch):
+    seen = script(monkeypatch, answer("Код — RUN-394."))
+    selected = workspace.parent / "Downloads" / "заявка.txt"
+    selected.parent.mkdir()
+    selected.write_text("RUN-394")
+    (workspace / selected.name).write_text("WRONG")
+    prompts = []
+    query = "Прочитай заявку в файле ~/Downloads/заявка.txt и назови код"
+    denied = desktop_chat.run(query, "analysis-denied", lambda q: prompts.append(q) or False)
+    assert not seen and desktop_chat.exit_code and "отменено" in denied
+    result = desktop_chat.run(query, "analysis", lambda q: prompts.append(q) or True)
+    assert not desktop_chat.exit_code and "RUN-394" in result
+    assert len(prompts) == 2 and all(str(selected) in q for q in prompts)
+    assert "WRONG" not in str(seen) and "RUN-394" in str(seen) and not seen[0]["tools"]
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS scoped file reads")
+def test_desktop_csv_preview_is_structured(workspace, desktop_chat, monkeypatch):
+    seen = script(monkeypatch)
+    path = workspace.parent / "Documents" / "товар.csv"
+    path.parent.mkdir()
+    path.write_text("Название,Цена\nБумага,80\n")
+    reply = desktop_chat.run("Прочитай ~/Documents/товар.csv", "csv", lambda q: True)
+    assert not seen and json.loads(reply)["rows"] == [["Бумага", "80"]]
+    assert not desktop_chat.exit_code
+
+
+def test_no_search_does_not_claim_to_have_found_sources(workspace, monkeypatch):
+    calls = script(monkeypatch)
+    agent = Agent(allowed_tools={"read_file"})
+    result = agent.run("когда играет барселона", "desktop-disabled-web")
+    assert agent.exit_code and "веб-поиск отключён" in result and not calls
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    ("web_search", {"query": "FC Barcelona schedule"}),
+    ("fetch_url", {"url": "https://example.org/schedule"}),
+])
+def test_desktop_web_denial_prevents_network(desktop_chat, monkeypatch, name, args):
+    script(monkeypatch, call(name, **args))
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: pytest.fail("unexpected network call"))
+    prompts = []
+    result = desktop_chat.run("когда играет барселона", "deny", lambda q: prompts.append(q) or False)
+    assert len(prompts) == 1 and next(iter(args.values())) in prompts[0]
+    assert desktop_chat.exit_code and "отменён" in result
+
+
+def test_desktop_search_does_not_authorize_opening_a_page(desktop_chat, monkeypatch):
+    url = "https://example.org/info"
+    calls, prompts = [], []
+    def navigate(link, timeout):
+        calls.append(link)
+        return f'<a class="result-link" href="{url}">Source</a>'
+
+    monkeypatch.setattr(web_reader, "read", navigate)
+    script(monkeypatch, call("web_search", query="источник"), call("fetch_url", url=url))
+    result = desktop_chat.run("Когда откроется выставка?", "deny-page",
+                              lambda q: prompts.append(q) or len(prompts) == 1)
+    assert len(prompts) == 2 and "источник" in prompts[0] and url in prompts[1]
+    assert len(calls) == 1 and "duckduckgo.com" in calls[0]
+    assert desktop_chat.exit_code and "отменён" in result
+
+
+@pytest.mark.parametrize(("question", "page", "wrong", "right"), [
+    ("Найди в интернете стоимость доставки", "Доставка стоит 420 рублей.", "Цена 800 рублей.", "Цена 420 рублей."),
+    ("Когда открывается музей?", "Открытие 12.02.2090 в 11:30.", "12.02.2090 в 14:30.", "12.02.2090 в 11:30."),
+    ("Проверь в браузере девиз", "Девиз «Все дороги ведут домой».",
+     "«Мы всегда открыты всему новому»", "«Все дороги ведут домой»"),
+    ("Узнай в сети, кто автор", "Автор — Иван.", "Иван. https://invented.example/", "Автор — Иван."),
+])
+def test_desktop_checks_page_not_search_preview(desktop_chat, monkeypatch, question, page, wrong, right):
+    url = "https://example.org/info"
+    prompts, calls = [], []
+
+    def read(link, timeout):
+        calls.append(link)
+        if link == url:
+            return f"<html><body><p>{page}</p></body></html>"
+        return (f'<html><body><table><tr><td><a class="result-link" href="{url}">Source</a></td></tr>'
+                f'<tr><td class="result-snippet">{wrong}</td></tr></table></body></html>')
+
+    monkeypatch.setattr(web_reader, "read", read)
+    script(monkeypatch, call("web_search", query="sample"), call("fetch_url", url=url), answer(wrong), answer(right))
+    result = desktop_chat.run(question, "verified", lambda q: prompts.append(q) or True)
+    assert len(prompts) == 2 and "sample" in prompts[0] and url in prompts[1]
+    assert len(calls) == 2 and calls[1] == url
+    assert not desktop_chat.exit_code and right in result and url in result and wrong not in result
+
+
+def test_desktop_rejects_repeated_unsupported_answer(desktop_chat, monkeypatch):
+    url = "https://example.org/info"
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: "<p>Курс для начинающих стоит 150 рублей.</p>")
+    bad = answer("Курс стоит 400 рублей.")
+    script(monkeypatch, call("fetch_url", url=url), bad, bad)
+    result = desktop_chat.run("Прочитай " + url, "unsupported", lambda q: True)
+    assert desktop_chat.exit_code and "подтвердить" in result and "400" not in result
+
+
+def test_desktop_keeps_verified_dates_and_clocks_together(desktop_chat, monkeypatch):
+    url = "https://example.org/program"
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: """<html><body>
+        <script type="application/ld+json">[
+          {"name":"Лекция","startDate":"2090-01-02T18:30"},
+          {"name":"Мастер-класс","startDate":"2090-01-03T11:00"}
+        ]</script></body></html>""")
+    wrong = answer("Лекция 02.01.2090 в 11:00.")
+    script(monkeypatch, call("fetch_url", url=url), wrong, wrong)
+    result = desktop_chat.run("Когда лекция?", "program", lambda q: True)
+    assert "02.01.2090 — Лекция · 18:30" in result and url in result
+    assert "02.01.2090 в 11:00" not in result and not desktop_chat.exit_code
+
+
+def test_desktop_rejects_a_claim_when_only_a_search_preview_exists(desktop_chat, monkeypatch):
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw:
+                        '<a class="result-link" href="https://example.org">Цена 400</a>')
+    bad = answer("Цена 400 рублей.")
+    script(monkeypatch, call("web_search", query="цена"), bad, bad)
+    prompts = []
+    result = desktop_chat.run("Найди в интернете цену", "preview", lambda q: prompts.append(q) or True)
+    assert len(prompts) == 1 and desktop_chat.exit_code and "400" not in result
+
+
+def test_desktop_private_network_is_not_a_web_source(monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("127.0.0.1", 443))])
+    with pytest.raises(PermissionError):
+        web_reader._check_destination("https://example.test/secret")
+    with pytest.raises(ValueError):
+        web_reader._check_destination("file:///private.txt")
 
 
 def test_isolated_agent_cannot_use_other_tools(workspace, monkeypatch):

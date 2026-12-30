@@ -264,7 +264,7 @@ def file_path(value, base=None):
     """Resolve relative tool arguments and plan constraints against the same folder."""
     path = Path(value)
     if path.parts and path.parts[0] == "~":
-        path = path.expanduser()
+        path = Path.home().joinpath(*path.parts[1:])
     if path.is_absolute():
         return path
     base = base or WORKDIR
@@ -290,6 +290,8 @@ def _safe_path(p: str) -> Path:
     path = raw.resolve()
     root = (WORKDIR if workspace_only.get() else Path.home()).resolve()
     if not path.is_relative_to(root):
+        if workspace_only.get():
+            raise PermissionError(f"Доступ ограничен рабочей папкой «{root}».")
         raise PermissionError("Only paths inside your home folder are allowed.")
     for candidate in (raw, path):
         normalized = candidate.as_posix().casefold()
@@ -661,7 +663,8 @@ class FileContent(str):
 
 
 class Tools:
-    def __init__(self, system=None):
+    def __init__(self, system=None, *, managed=False):
+        self.managed = managed
         self.session = "cli"
         self.message_id = None
         self.test_file = False
@@ -706,13 +709,17 @@ class Tools:
             "test_request": origin["test_file"] if origin else None,
         }, ensure_ascii=False)
 
-    def list_dir(self, path=".", **kw):
+    def _directory_entries(self, path="."):
         if not path or path.strip().lower() in ("workspace", "workdir", "working folder", "work folder"):
             path = "."
         p = _safe_path(path)
-        if not p.exists():
-            return f"Error: {p} does not exist. The working folder is {WORKDIR}."
-        entries = sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())
+        return p, sorted(x.name + ("/" if not x.is_symlink() and x.is_dir() else "") for x in p.iterdir())
+
+    def list_dir(self, path=".", **kw):
+        try:
+            p, entries = self._directory_entries(path)
+        except FileNotFoundError as exc:
+            return f"Error: {exc.filename} does not exist. The working folder is {WORKDIR}."
         listing = "\n".join(entries[:200]) or "(empty)"
         if len(entries) > 200:
             listing += f"\n[showing 200 of {len(entries)} entries]"
@@ -762,18 +769,22 @@ class Tools:
 
     def read_table(self, path, limit=20, sheet=None, **kw):
         """Read CSV/XLSX and return columns and the first N data rows."""
-        import csv
-        import json
-
         p = _safe_path(path)
 
         if not p.exists() or not p.is_file():
             return f"Error: table file does not exist: {p}"
+        return self._table(p, limit, sheet)
+
+    @staticmethod
+    def _table(p, limit, sheet, *, data=None):
+        import csv
+        import io
 
         limit = max(1, min(int(limit), 100))
 
         if p.suffix.lower() == ".csv":
-            with p.open("r", encoding="utf-8-sig", newline="") as f:
+            stream = io.BytesIO(data) if data is not None else p.open("rb")
+            with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as f:
                 reader = csv.reader(f)
                 headers = next(reader, [])
                 rows = []
@@ -793,7 +804,7 @@ class Tools:
                 return "Error: openpyxl is not installed."
 
             workbook = load_workbook(
-                p,
+                io.BytesIO(data) if data is not None else p,
                 read_only=True,
                 data_only=False,
             )
@@ -1419,23 +1430,38 @@ class Tools:
         query = query or kw.get("q") or kw.get("text")
         if not isinstance(query, str) or not query.strip():
             return "Error: web_search needs 'query'."
-        from ddgs import DDGS
         from lxml import html
 
-        for backend in ("duckduckgo,brave", "lite"):
+        if self.managed:
+            query = " ".join(query.split())
+            if not query.isprintable() or len(query) > 1024:
+                return "Error: укажите короткий поисковый запрос без управляющих символов."
+            if self.confirm(f"Отправить запрос в DuckDuckGo?\n{query}") is not True:
+                return "User declined."
+        for backend in (("lite",) if self.managed else ("duckduckgo,brave", "lite")):
             try:
                 if backend == "lite":
                     url = "https://lite.duckduckgo.com/lite/?" + urlencode({"q": query})
-                    _, charset, body = _http_get(url, timeout=5)
-                    page = html.fromstring(_decode(body, charset))
+                    if self.managed:
+                        from . import web_reader
+                        if _web_url_blocked(url):
+                            return "Error: website blocked by the domain filter."
+                        raw = web_reader.read(url, timeout=10)
+                    else:
+                        _, charset, body = _http_get(url, timeout=5)
+                        raw = _decode(body, charset)
+                    page = html.fromstring(raw)
                     res = []
                     for link in page.xpath('//a[@class="result-link"][@href]'):
                         snippet = link.xpath('following::td[@class="result-snippet"][1]')
                         res.append({"title": link.text_content(), "href": link.get("href"),
                                     "body": snippet[0].text_content() if snippet else ""})
                 else:
+                    from ddgs import DDGS
                     res = DDGS(timeout=4).text(query, max_results=10, backend=backend)
             except Exception as exc:
+                if self.managed and isinstance(exc, (ValueError, OSError)):
+                    return f"Error: {exc}"
                 detail = type(exc).__name__
                 continue
             results = []
@@ -1446,7 +1472,7 @@ class Tools:
                 if re.fullmatch(r"https?://[^/\s?#]+[^\s]*", url, re.I) and not _web_url_blocked(url):
                     title = " ".join((result.get("title") or url).split())
                     snippet = " ".join((result.get("body") or "").split())
-                    results.append(f"{title}\n{url}\n{snippet[:500]}")
+                    results.append(f"{title}\n{url}" + ("" if self.managed else f"\n{snippet[:500]}"))
             if results:
                 return "\n\n".join(results[:6])
             detail = "no permitted results"
@@ -1464,16 +1490,25 @@ class Tools:
         url = normalize_url(url)
         if _web_url_blocked(url):
             return "Error: website blocked by the domain filter."
-        try:
-            final_url, charset, body = _http_get(url, timeout=timeout)
-        except HTTPError as exc:
-            if exc.code != 403:
-                raise
-            return (
-                f"Error: HTTP 403 Forbidden for {url}. "
-                "If browser access is allowed for this task, use browser_open with the same URL."
-            )
-        raw = _decode(body, charset)
+        if self.managed:
+            from . import web_reader
+            if not url.isprintable() or len(url) > 4096:
+                return "Error: некорректный адрес страницы."
+            if self.confirm(f"Открыть страницу в изолированном браузере для проверки фактов?\n{url}") is not True:
+                return "User declined."
+            final_url = url
+            raw = web_reader.read(url, timeout=15)
+        else:
+            try:
+                final_url, charset, body = _http_get(url, timeout=timeout)
+            except HTTPError as exc:
+                if exc.code != 403:
+                    raise
+                return (
+                    f"Error: HTTP 403 Forbidden for {url}. "
+                    "If browser access is allowed for this task, use browser_open with the same URL."
+                )
+            raw = _decode(body, charset)
         text = _page_text(raw)[:6500]
         link_html = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
         return text + _links_section(link_html, final_url)
@@ -1504,15 +1539,21 @@ class Tools:
 
     def open_app(self, name=None, **kw):
         name = name or kw.get("app") or kw.get("app_name") or kw.get("application") or kw.get("program")
-        if name and self._confirm_desktop() and not self.confirm(f"Open '{name}'?"):
+        if self.managed:
+            # A tool invocation by a model always needs permission, even for an exact name.
+            result = self.system.open_app(name, authorize=lambda question, *, exact: self.confirm(question))
+        elif name and self._confirm_desktop() and not self.confirm(f"Open '{name}'?"):
             return "User declined. App was not opened."
-        result = self.system.open_app(name)
+        else:
+            result = self.system.open_app(name)
         if result.startswith("Opened app:"):
             self.desktop.reset()
             self.desktop.launched = result.removeprefix("Opened app:").strip().rstrip(".")
         return result
 
     def list_apps(self, filter="", **kw):
+        if self.managed and not self.confirm("Показать список установленных приложений?"):
+            return "User declined."
         return self.system.list_apps(filter or kw.get("query") or kw.get("name") or "")
 
     # ---- desktop ----

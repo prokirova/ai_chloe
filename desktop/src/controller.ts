@@ -27,7 +27,7 @@ export function save(key: string, value: string) {
 }
 
 const initial: State = {
-  phase: "loading", port: 0, version: "", managed: false, models: [], projects: [],
+  phase: "loading", port: 0, version: "", managed: false, canPickProject: false, models: [], projects: [],
   sessions: [], open: [], sid: "", focus: "", jobs: [], events: [], activity: false,
   loading: false, older: false, busy: false,
 };
@@ -58,6 +58,8 @@ type Feed = ReturnType<typeof feed>;
 
 export class Desktop {
   readonly port: Port;
+  // Match style.css. When the panel floats over the chat, only open it on explicit request.
+  readonly activityOverlay = window.matchMedia("(max-width: 1030px)");
   private state = initial;
   private listeners = new Set<() => void>();
   private unlisten?: () => void;
@@ -214,7 +216,7 @@ export class Desktop {
       job ??= jobs.at(-1);
       this.patch({ jobs, loading: false, older: rows.length === 50 });
       stream.ready = true;
-      if (job) this.focus(job.id, Boolean(focus) || this.state.activity);
+      if (job) this.focus(job.id, Boolean(focus) && !this.activityOverlay.matches);
       void this.probe();
       this.schedule(stream);
     } catch (error) {
@@ -319,7 +321,7 @@ export class Desktop {
     }
     const job = this.state.jobs.find(j => j.id === jid);
     const action = events.some(e => e.type.startsWith("tool.") || e.type.startsWith("tests."));
-    const reveal = stream.muted !== jid && job && active(job) &&
+    const reveal = !this.activityOverlay.matches && stream.muted !== jid && job && active(job) &&
       (job.approval || action || this.session?.project);
     this.patch({ events, ...(reveal ? { activity: true } : {}) });
   }
@@ -365,13 +367,30 @@ export class Desktop {
     }
   }
 
+  private async createSession(project?: string) {
+    const session = await this.port.call("create", project
+      ? { project, title: leaf(project).slice(0, 150), model: this.session?.model, mode: "plan" } : {});
+    this.overviewId++;
+    this.patch({ sessions: [session, ...this.state.sessions.filter(s => s.id !== session.id)] });
+    await this.select(session.id);
+  }
+
   create(project?: string) {
-    return this.mutate(async () => {
-      const session = await this.port.call("create", project ? { project, title: leaf(project).slice(0, 150) } : {});
-      this.overviewId++;
-      this.patch({ sessions: [session, ...this.state.sessions.filter(s => s.id !== session.id)] });
-      await this.select(session.id);
+    return this.mutate(() => this.createSession(project));
+  }
+
+  async pickProject() {
+    if (!this.state.managed || !this.state.canPickProject) return false;
+    const generation = this.generation;
+    let opened = false;
+    const ok = await this.mutate(async () => {
+      const choice = await this.port.call("pickProject");
+      if (!choice || generation !== this.generation) return;
+      this.patch({ projects: choice.projects });
+      await this.createSession(choice.project);
+      opened = true;
     });
+    return ok && opened;
   }
 
   private async change(sid: string, settings: { mode?: Mode; model?: string; title?: string }) {
@@ -410,7 +429,7 @@ export class Desktop {
       if (this.pending.get(sid)?.request_id === request_id) this.pending.delete(sid);
       if (sid === this.state.sid) {
         this.patch({ jobs: merge(this.state.jobs, [job]) });
-        this.focus(job.id, !!this.session?.project);
+        this.focus(job.id, !!this.session?.project && !this.activityOverlay.matches);
       }
     });
   }
@@ -422,7 +441,7 @@ export class Desktop {
       const row = await this.port.call(op, data);
       if (row.session_id === this.state.sid) {
         this.patch({ jobs: merge(this.state.jobs, [row]) });
-        this.focus(jid, true);
+        this.focus(jid, !this.activityOverlay.matches);
       }
     });
   }

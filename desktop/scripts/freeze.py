@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build" / "desktop"
 EXCLUDED = (
     "torch", "tensorflow", "numpy", "scipy", "pandas", "sklearn", "matplotlib", "IPython", "pytest",
-    "playwright", "selenium", "pyautogui", "pywinauto", "winrt", "telegram", "mcp", "ddgs",
+    "selenium", "pyautogui", "pywinauto", "winrt", "telegram", "mcp", "ddgs",
     "tkinter", "pylsp", "jedi", "faster_whisper", "av", "cv2", "onnxruntime",
 )
 

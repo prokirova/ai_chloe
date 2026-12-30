@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { locale } from "../src/i18n";
 import { event, fixture, job } from "./fixture";
@@ -12,6 +12,43 @@ const approval = {
 };
 
 describe("Desktop", () => {
+  it("cancels the native chooser without granting a folder, then opens the selection in Plan", async () => {
+    const user = userEvent.setup();
+    const { desk, call, state } = fixture();
+    render(<App desk={desk} />);
+    await screen.findByText("Чем могу помочь?");
+    await user.click(button("Проекты"));
+    expect(screen.queryByText(/desktop\.json|python -m chloe/)).toBeNull();
+    await user.click(button("Выбрать папку…"));
+    expect(call).toHaveBeenCalledWith("pickProject");
+    expect(call.mock.calls.some(([op]) => op === "create")).toBe(false);
+    expect(desk.snapshot().projects).toEqual([]);
+    state.folder = "/tmp/Новый проект";
+    await user.click(button("Выбрать папку…"));
+    await waitFor(() => expect(desk.session?.project).toEqual(state.folder));
+    expect(call).toHaveBeenCalledWith("create", {
+      project: state.folder, title: "Новый проект", mode: "plan", model: "llama",
+    });
+    expect(screen.getByRole("combobox", { name: "Режим проекта" })).toHaveValue("plan");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(button("Проекты"));
+    expect(within(screen.getByRole("dialog")).getByText(state.folder)).toBeVisible();
+  });
+
+  it("respects a server with a fixed set of projects", async () => {
+    const user = userEvent.setup();
+    const { desk, call, connection } = fixture();
+    connection.canPickProject = false;
+    connection.projects = ["/tmp/shop"];
+    render(<App desk={desk} />);
+    await screen.findByText("Чем могу помочь?");
+    await user.click(button("Проекты"));
+    expect(screen.queryByText("Выбрать папку…")).toBeNull();
+    expect(screen.getByText("/tmp/shop")).toBeVisible();
+    expect(await desk.pickProject()).toBe(false);
+    expect(call.mock.calls.some(([op]) => op === "pickProject")).toBe(false);
+  });
+
   it("starts in Russian and persists a live language and motion change", async () => {
     const user = userEvent.setup();
     const view = render(<App desk={fixture().desk} />);
@@ -58,6 +95,25 @@ describe("Desktop", () => {
     expect(screen.queryByText("provider.invalid")).not.toBeInTheDocument();
   });
 
+  it("keeps the approval visible when the activity panel would cover the chat", async () => {
+    const media = Object.assign(new EventTarget(), { matches: false });
+    vi.mocked(window.matchMedia).mockReturnValueOnce(media as MediaQueryList);
+    const { desk, call } = fixture([job({ status: "waiting_approval", approval })]);
+    const user = userEvent.setup();
+    render(<App desk={desk} />);
+    expect(await screen.findByRole("button", { name: "Свернуть панель" })).toBeVisible();
+    act(() => {
+      media.matches = true;
+      media.dispatchEvent(new Event("change"));
+    });
+    expect(document.querySelector(".activity")).toBeNull();
+    await user.click(button("Открыть панель действий"));
+    await user.click(button("Свернуть панель"));
+    await user.click(button("Отклонить"));
+    expect(call).toHaveBeenCalledWith("approval", expect.objectContaining({ allow: false }));
+    expect(document.querySelector(".activity")).toBeNull();
+  });
+
   it("disables the buttons of an expired request", async () => {
     const { desk } = fixture([job({ status: "waiting_approval", approval: { ...approval, expires: 1 } })]);
     render(<App desk={desk} />);
@@ -82,6 +138,20 @@ describe("Desktop", () => {
     expect(screen.getByText("CODE = 42")).toBeInTheDocument();
     expect(document.querySelector(".satellite.working")).toBeNull();
     expect(screen.queryByText("Выполнено")).toBeNull();
+  });
+
+  it("does not label a denied tool call as a partial result", async () => {
+    const { desk, state, emit } = fixture([job({ preview: "Черновой текст" })]);
+    render(<App desk={desk} />);
+    expect(await screen.findByText("Черновой текст")).toBeVisible();
+    state.jobs[0] = job({ status: "failed", result: "Запрос отменён." });
+    act(() => {
+      emit({ ...event(1, "tool.finished", { ok: false, name: "web_search" }),
+        output: { output: "User declined.", truncated: 0 } });
+      emit(event(2, "job.failed"));
+    });
+    expect(await screen.findByText("Запрос отменён.")).toBeVisible();
+    expect(screen.queryByText("Частичный результат")).toBeNull();
   });
 
   it("renders tables, a literal diff and safe web links without loading external images", async () => {

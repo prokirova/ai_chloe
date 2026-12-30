@@ -74,10 +74,10 @@ class SystemTools:
 
         self.desktop = Desktop()
 
-    def open_app(self, name):
+    def open_app(self, name, **options):
         from . import apps
 
-        return apps.open_app(name)
+        return apps.open_app(name, **options)
 
     def list_apps(self, query):
         from . import apps

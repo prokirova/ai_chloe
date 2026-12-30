@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  Activity, ChevronDown, ChevronRight, Cloud, Folder, History, Layers, Menu, MessageSquare, Monitor,
+  Activity, ChevronDown, ChevronRight, Cloud, Folder, FolderOpen, History, Layers, Menu, MessageSquare, Monitor,
   PanelRightOpen, Pencil, Plus, RefreshCw, Settings, X,
 } from "lucide-react";
 import { active, issue, leaf, type HistoryRow, type Issue, type Model, type Task } from "./api";
@@ -135,10 +135,18 @@ function Models({ page, close }: Close & { page: Page }) {
 function Projects({ close }: Close) {
   const { t, title } = useLocale();
   const desk = useDesktop();
-  const { projects, sessions, phase, busy } = useStateView();
+  const { projects, sessions, phase, busy, managed, canPickProject, error } = useStateView();
   const disabled = phase !== "ready" || busy;
   return <Modal title={t.projects} close={close}>
-    <p>{t.projectHint}</p>
+    {managed && canPickProject ? <>
+      <p>{t.projectHint}</p>
+      <button className="primary pick-project" disabled={disabled}
+        onClick={async () => { if (await desk.pickProject()) close(); }}>
+        <FolderOpen />{t.pickProject}
+      </button>
+    </> : <p>{projects.length ? t.serverProjects : t.noProjects}</p>}
+    {error && <ErrorBox error={error} dismiss={() => desk.report()} />}
+    {projects.length > 0 && <h3 className="project-list-title">{t.projectFolders}</h3>}
     {projects.map(project => <div className="project-item" key={project}>
       <button className="choice" disabled={disabled} onClick={async () => { if (await desk.create(project)) close(); }}>
         <Folder /><span><strong>{leaf(project)}</strong><small>{project}</small></span><Plus />
@@ -149,10 +157,6 @@ function Projects({ close }: Close) {
           <MessageSquare /><span>{title(row)}</span><small>{t.mode[row.mode]}</small>
         </button>)}
     </div>)}
-    {!projects.length && <section className="card">
-      <h3>{t.noProjects}</h3><p>{t.projectHelp}</p>
-      <pre>python -m chloe serve --project .</pre>
-    </section>}
   </Modal>;
 }
 

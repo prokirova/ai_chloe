@@ -1,6 +1,7 @@
 """Bind durable session settings to the existing personal and coding engines."""
 
 import os
+import sys
 
 from .. import core, execution, memory, models, tools
 from ..agent import Agent
@@ -18,16 +19,20 @@ def session_key(session):
 
 
 class Engine:
-    def __init__(self, projects=(), registry=None, groups=()):
+    def __init__(self, projects=(), registry=None, groups=(), *, managed=False):
+        self.managed = managed
         self.registry = registry or ToolRegistry()
         self.roots = {str(Workspace(path).root) for path in projects}
         self.open_projects = {}
         self.allowed = {"plan_task", "select_tools"}
         for group in {"files", "tables", "memory", *groups}:
             self.allowed.update(tools.TOOL_GROUPS[group])
-        # Interactive browser state is tied to a single Playwright thread.
-        # Server-side web lookups use HTTP only.
+        # Never share an interactive browser, keyboard or screen between jobs.
         self.allowed = {name for name in self.allowed if not name.startswith("browser_")}
+        if managed:
+            self.allowed.update({"web_search", "fetch_url"})
+            if sys.platform == "darwin":
+                self.allowed.update({"open_app", "list_apps"})
 
     def validate_project(self, project):
         if project not in self.roots:
@@ -104,7 +109,8 @@ class Engine:
                     project.confirm = lambda _: False
             token = tools.workspace_only.set(True)
             try:
-                agent = Agent(allowed_tools=self.allowed.union(registry.names()), registry=registry)
+                agent = Agent(allowed_tools=self.allowed.union(registry.names()), registry=registry,
+                              managed=self.managed)
                 memory.model(key, session["model"])
                 if task_id is not None:
                     result = agent.run("", key, confirm, resume=task_id)

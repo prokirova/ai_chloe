@@ -15,6 +15,29 @@ from chloe.platform.views import model_status
 TOKEN = "t" * 40
 
 
+def test_project_picker_ignores_stale_folders_and_rejects_replaced_links(tmp_path, monkeypatch):
+    from chloe.platform.desktop_projects import projects, remember_project
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(config, "HOME", home)
+    monkeypatch.delenv("CHLOE_DESKTOP_PROJECTS", raising=False)
+    project = tmp_path / "shop"
+    project.mkdir()
+    root = remember_project(str(project))
+    assert projects() == {root}
+    moved = tmp_path / "moved"
+    project.rename(moved)
+    assert not projects()
+    try:
+        project.symlink_to(moved, target_is_directory=True)
+    except OSError:
+        return  # Windows accounts without the symlink privilege.
+    assert not projects()
+    with pytest.raises(PermissionError):
+        remember_project(str(project))
+
+
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     tmp_path = tmp_path.resolve()

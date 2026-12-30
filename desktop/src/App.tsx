@@ -34,7 +34,7 @@ const Message = memo(function Message({ job, onFile, events, activity, connected
   const ongoing = active(job);
   const working = job.status === "running" && connected;
   const partial = selected && job.status !== "succeeded" && !ongoing &&
-    events.some(e => e.type === "checkpoint.saved" || e.output);
+    events.some(e => e.type === "checkpoint.saved" || (e.output && e.data.ok !== false));
   return <article id={"job-" + job.id} className="turn">
     <div className="question-bubble">
       <div className="question-text" dir="auto">{job.text || job.tool}</div>

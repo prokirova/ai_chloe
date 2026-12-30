@@ -1,4 +1,5 @@
-"""Source-only mode: answers must come from text a tool actually retrieved, and quotes must really be in it."""
+"""Validate claims against retrieved material rather than search previews."""
+import json
 import re
 import unicodedata
 
@@ -56,6 +57,31 @@ def usable_evidence(evidence, min_chars: int = 300):
             continue
         good.append(e)
     return good
+
+
+def opened_pages(events):
+    """Keep provenance through retries and resume. Links, previews and failures are not page text."""
+    pages = {}
+    for event in events:
+        if event["name"] != "fetch_url" or not event["ok"]:
+            continue
+        url = json.loads(event["arguments"]).get("url")
+        if not url:
+            continue
+        text = event["result"].removeprefix(f"Source URL: {url}\n").split("LINKS ON THIS PAGE", 1)[0].strip()
+        if usable_evidence([text], min_chars=1):
+            pages[url] = text
+    return pages
+
+
+def unsupported_numbers(answer, source):
+    """Compare numeric claims after the caller has checked dates, clocks and links."""
+    def values(text):
+        text = re.sub(r"(?m)^\s*\d+[.)]\s+", "", text)
+        text = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}\b)", "", text)
+        return {value.replace(",", ".") for value in re.findall(r"(?<!\w)[−-]?\d+(?:[.,]\d+)?%?(?!\w)", text)}
+
+    return values(answer) - values(source)
 
 
 _QUOTE = re.compile(r"«([^»]+)»|“([^”]+)”|\"([^\"\n]+)\"")

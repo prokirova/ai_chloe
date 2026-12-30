@@ -41,7 +41,10 @@ ALIASES = {
 }
 if SYSTEM == "Darwin":
     ALIASES.update({"календарь": "calendar", "блокнот": "textedit", "калькулятор": "calculator", "проводник": "finder",
-                    "настройки": "system settings", "параметры": "system settings", "терминал": "terminal"})
+                    "настройки": "system settings", "параметры": "system settings", "терминал": "terminal",
+                    "заметки": "notes", "почта": "mail", "карты": "maps", "напоминания": "reminders",
+                    "сафари": "safari", "музыка": "music", "фото": "photos", "сообщения": "messages",
+                    "часы": "clock", "контакты": "contacts", "файндер": "finder", "просмотр": "preview"})
 
 _SKIP = ("uninstall", "удалить", "удаление", "readme", "help", "справка", "documentation", "release notes")
 CACHE_SECONDS = 300
@@ -87,7 +90,11 @@ def _mac_apps() -> dict:
                  Path("/System/Applications/Utilities"), Path.home() / "Applications"):
         if base.is_dir():
             for app in base.glob("*.app"):
-                apps.setdefault(app.stem, str(app))
+                if app.is_dir():
+                    apps.setdefault(app.stem, str(app))
+    finder = Path("/System/Library/CoreServices/Finder.app")
+    if finder.is_dir():
+        apps.setdefault("Finder", str(finder))
     return apps
 
 
@@ -110,7 +117,24 @@ def _launch(target: str) -> None:
         subprocess.Popen([exe], close_fds=True,
                          creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     elif SYSTEM == "Darwin":
-        subprocess.Popen(["open", target])
+        from AppKit import NSRunningApplication
+        from Foundation import NSBundle
+
+        path = Path(target).resolve(strict=True)
+        bundle = NSBundle.bundleWithPath_(str(path))
+        identifier = bundle.bundleIdentifier() if bundle else None
+        if not identifier or path.suffix.casefold() != ".app" or not path.is_dir():
+            raise ValueError("Это не установленное приложение macOS.")
+        result = subprocess.run(["/usr/bin/open", str(path)], capture_output=True, timeout=10)
+        if result.returncode:
+            raise OSError("macOS отклонила запуск приложения.")
+        for _ in range(40):
+            for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(identifier):
+                url = app.bundleURL()
+                if url and not app.isTerminated() and Path(url.path()).resolve() == path:
+                    return
+            time.sleep(0.1)
+        raise OSError("macOS не подтвердила запуск приложения.")
     else:
         raise OSError(f"Opening apps is not supported on {SYSTEM}.")
 
@@ -129,7 +153,12 @@ def _match(query: str, names):
     return None, hits[:5]
 
 
-def open_app(name: str) -> str:
+def matches_installed(query: str) -> bool:
+    """Resolve a potential app name before interpreting words in it as commands."""
+    return bool(query) and any(_match(ALIASES.get(_norm(query), query), installed()))
+
+
+def open_app(name: str, *, authorize=None) -> str:
     query = (name or "").strip().strip("\"'«»\ufffd").strip()
     if not query:
         return "Error: open_app needs the application name."
@@ -146,11 +175,27 @@ def open_app(name: str) -> str:
 
     try:
         if best:
-            _launch(apps[best])
+            target = apps[best]
+            if authorize is not None:
+                selected = Path(target).resolve(strict=True)
+                version = selected.stat()
+                # Match the resolved bundle as well as its displayed name. macOS can
+                # expose a system app through a link in /Applications.
+                exact = (
+                    _norm(search) == _norm(best) == _norm(selected.stem)
+                    and sum(_norm(n) == _norm(best) for n in apps) == 1
+                    and (selected == Path(target) or selected.is_relative_to("/System"))
+                )
+                if authorize(f"Открыть приложение «{best}»?\n{selected}", exact=exact) is not True:
+                    return "User declined. App was not opened."
+                if selected != Path(target).resolve(strict=True) or not os.path.samestat(version, selected.stat()):
+                    raise ValueError("Путь к приложению изменился. Повторите запрос.")
+                target = str(selected)
+            _launch(target)
             return f"Opened app: {best}."
         if others:
             return f"Error: multiple apps match '{query}': {', '.join(others)}. Use the exact name."
-        if SYSTEM == "Windows":  # built-in tools that are not in the Start menu: notepad.exe, ms-settings:, ...
+        if SYSTEM == "Windows" and authorize is None:  # built-in tools not in the Start menu
             target = alias if alias and (alias.endswith(":") or shutil.which(alias)) else shutil.which(query + ".exe")
             if target:
                 _launch(target)

@@ -21,20 +21,31 @@ export function event(id: number, type: string, data: JournalEvent["data"] = {})
 
 export function fixture(initial: Job[] = []) {
   const connection: Connection = {
-    port: 8765, managed: true, version: "test", projects: [], open: [],
+    port: 8765, managed: true, canPickProject: true, version: "test", projects: [], open: [],
     sessions: [{...session}],
     models: [
       { name: "llama", provider: "llama", model: "Local GGUF", kind: "local" },
       { name: "zai", provider: "zai", model: "Test API", kind: "api", host: "provider.invalid" },
     ],
   };
-  const state = { jobs: initial, events: [] as JournalEvent[], sub: "", onStream: (_s: Stream) => {} };
+  const state = { jobs: initial, events: [] as JournalEvent[], sub: "", onStream: (_s: Stream) => {},
+    folder: null as string | null };
   const open = vi.fn(async (_url: string) => {});
   const overview = () => ({ sessions: [...connection.sessions], open: state.jobs.filter(active) });
   const call = vi.fn(async (op: string, data: Record<string, unknown> = {}) => {
     switch (op) {
       case "connect": return { ...connection, ...overview() };
       case "overview": return overview();
+      case "pickProject": {
+        if (!state.folder) return null;
+        if (!connection.projects.includes(state.folder)) connection.projects.push(state.folder);
+        return { project: state.folder, projects: [...connection.projects] };
+      }
+      case "create": {
+        const row = { ...session, ...data, id: "c".repeat(32) };
+        connection.sessions.unshift(row);
+        return row;
+      }
       case "profile": return {
         ...connection.models.find(m => m.name === data.model),
         state: data.model === "llama" ? "unavailable" : "unverified",

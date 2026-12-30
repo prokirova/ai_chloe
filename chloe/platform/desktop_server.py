@@ -1,36 +1,20 @@
 """Lifecycle of a server started by Chloe Desktop, independent of the window."""
 
 import asyncio
-import json
 import os
 import time
-from pathlib import Path
 
 import uvicorn
 
-from .. import config
 from .api import create_app
 from .auth import credential
-
-
-def projects():
-    """Only operator configuration can extend access, never a renderer request."""
-    file = config.HOME / "desktop.json"
-    values = os.getenv("CHLOE_DESKTOP_PROJECTS")
-    if values:
-        roots = json.loads(values)
-    elif file.is_file():
-        roots = json.loads(file.read_text("utf-8-sig"))["projects"]
-    else:
-        return []
-    if not isinstance(roots, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in roots):
-        raise ValueError("Invalid project roots")
-    return roots
+from .desktop_projects import projects
 
 
 class ManagedServer:
     def __init__(self, port, *, grace=45):
         self.grace = grace
+        self.can_pick_project = not os.getenv("CHLOE_DESKTOP_PROJECTS")
         self.touch()
         self.app = create_app(credential(create=True), desktop=self, projects=projects())
         self.server = uvicorn.Server(uvicorn.Config(
