@@ -1,9 +1,9 @@
-"""One navigation in an isolated browser. No cookies, scripts or follow-up requests."""
+"""Read public search results and isolated source pages without personal cookies."""
 
 import ipaddress
 import socket
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from . import execution
 
@@ -16,6 +16,25 @@ def _check_destination(url):
     addresses = socket.getaddrinfo(dest.hostname, dest.port or 443, type=socket.SOCK_STREAM)
     if not addresses or any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
         raise PermissionError("Адрес локальной сети недоступен для поиска.")
+
+
+def search_html(url, timeout):
+    """Fetch the search engine's static HTML without launching a browser."""
+    import httpx
+
+    execution.check()
+    _check_destination(url)
+    with httpx.stream("GET", url, headers={"User-Agent": "ChloeDesktop/0.6.0"},
+                      timeout=timeout, trust_env=False, follow_redirects=False) as response:
+        if response.status_code != 200:
+            raise OSError(f"HTTP {response.status_code}")
+        body = bytearray()
+        for chunk in response.iter_bytes(65536):
+            execution.check()
+            body.extend(chunk)
+            if len(body) >= 1_500_000:
+                break
+        return body.decode(response.encoding or "utf-8", errors="replace")
 
 
 def read(url, timeout):
@@ -42,12 +61,10 @@ def read(url, timeout):
                         return route.abort()
                     requested = True
                     try:
-                        # Do not let a redirect, a refresh or an embedded resource
-                        # silently spend approval for a different URL.
+                        # Do not let the source redirect to an unchecked destination.
                         response = route.fetch(url=url, max_redirects=0, timeout=timeout * 1000)
                         if 300 <= response.status < 400:
-                            location = urljoin(url, response.headers.get("location", ""))
-                            problem = f"Переадресация требует отдельного разрешения — {location}"
+                            problem = "Страница перенаправляет на другой адрес. Выберите другой источник."
                         elif not response.ok:
                             problem = f"HTTP {response.status}"
                         elif response.headers.get("content-disposition", "").lower().startswith("attachment"):

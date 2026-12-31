@@ -381,33 +381,67 @@ def test_no_search_does_not_claim_to_have_found_sources(workspace, monkeypatch):
     assert agent.exit_code and "веб-поиск отключён" in result and not calls
 
 
-@pytest.mark.parametrize(("name", "args"), [
-    ("web_search", {"query": "FC Barcelona schedule"}),
-    ("fetch_url", {"url": "https://example.org/schedule"}),
+def test_desktop_search_retries_static_html_without_approval(desktop_chat, monkeypatch):
+    calls = []
+
+    def search(url, timeout):
+        calls.append(url)
+        if "lite.duckduckgo.com" in url:
+            raise OSError("HTTP 403")
+        return '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fexample.org%2Finfo">Source</a>'
+
+    monkeypatch.setattr(web_reader, "search_html", search)
+    monkeypatch.setattr(web_reader, "read", lambda url, timeout: "<p>Высота — 330 метров.</p>")
+    script(monkeypatch, call("web_search", query="tower height"),
+           call("fetch_url", url="https://example.org/info"), answer("330 метров."))
+    result = desktop_chat.run("Какая сейчас высота башни?", "auto-web", pytest.fail)
+    assert len(calls) == 2 and "html.duckduckgo.com" in calls[1]
+    assert not desktop_chat.exit_code and "330" in result and "https://example.org/info" in result
+
+
+@pytest.mark.parametrize(("question", "attachment"), [
+    ("Когда откроется выставка? Ответь без интернета", ""),
+    ("Какая сейчас стоимость доставки?", "Private attachment data"),
 ])
-def test_desktop_web_denial_prevents_network(desktop_chat, monkeypatch, name, args):
-    script(monkeypatch, call(name, **args))
-    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: pytest.fail("unexpected network call"))
-    prompts = []
-    result = desktop_chat.run("когда играет барселона", "deny", lambda q: prompts.append(q) or False)
-    assert len(prompts) == 1 and next(iter(args.values())) in prompts[0]
-    assert desktop_chat.exit_code and "отменён" in result
+def test_desktop_offline_request_has_no_web_tools(desktop_chat, monkeypatch, question, attachment):
+    from chloe import execution
+
+    monkeypatch.setattr(execution, "references", lambda: attachment)
+    seen = script(monkeypatch, answer("Без проверки не знаю."))
+    desktop_chat.run(question, "offline", pytest.fail)
+    assert not any(t["function"]["name"] in {"web_search", "fetch_url"} for t in seen[0]["tools"] or [])
 
 
-def test_desktop_search_does_not_authorize_opening_a_page(desktop_chat, monkeypatch):
-    url = "https://example.org/info"
-    calls, prompts = [], []
-    def navigate(link, timeout):
-        calls.append(link)
-        return f'<a class="result-link" href="{url}">Source</a>'
+def test_desktop_unknown_fact_triggers_search_without_permission(desktop_chat, monkeypatch):
+    url = "https://example.org/about"
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw: f'<a class="result-link" href="{url}">About</a>')
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: "<p>Основатель музея — Андрей.</p>")
+    requests = script(monkeypatch, answer("Не знаю."), call("web_search", query="история музея"),
+                      call("fetch_url", url=url), answer("Основатель музея — Андрей."))
+    result = desktop_chat.run("Кто основал музей?", "uncertain", pytest.fail)
+    assert [s["function"]["name"] for s in requests[0]["tools"]] == ["web_search"]
+    assert not desktop_chat.exit_code and "Андрей" in result and url in result
 
-    monkeypatch.setattr(web_reader, "read", navigate)
-    script(monkeypatch, call("web_search", query="источник"), call("fetch_url", url=url))
-    result = desktop_chat.run("Когда откроется выставка?", "deny-page",
-                              lambda q: prompts.append(q) or len(prompts) == 1)
-    assert len(prompts) == 2 and "источник" in prompts[0] and url in prompts[1]
-    assert len(calls) == 1 and "duckduckgo.com" in calls[0]
-    assert desktop_chat.exit_code and "отменён" in result
+
+def test_desktop_simple_chat_stays_local(desktop_chat, monkeypatch):
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw: pytest.fail("unexpected network"))
+    script(monkeypatch, answer("Привет!"))
+    assert desktop_chat.run("Привет", "greet", pytest.fail) == "Привет!"
+
+
+def test_desktop_does_not_visit_invented_results(desktop_chat, monkeypatch):
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw: "<p>No results</p>")
+    monkeypatch.setattr(web_reader, "read", lambda *a, **kw: pytest.fail("unknown URL"))
+    script(monkeypatch, call("web_search", query="выставка"),
+           call("fetch_url", url="https://invented.example/"), answer("Не знаю"), answer("Не знаю"))
+    desktop_chat.run("Когда откроется выставка?", "failed-search", pytest.fail)
+    assert desktop_chat.exit_code
+
+
+@pytest.mark.parametrize("query", ["~/Documents/report.txt", "password=secret", "a@example.org"])
+def test_desktop_blocks_private_search_terms(desktop_chat, monkeypatch, query):
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw: pytest.fail("private query"))
+    assert desktop_chat.tools.web_search(query).startswith("Error:")
 
 
 @pytest.mark.parametrize(("question", "page", "wrong", "right"), [
@@ -428,10 +462,11 @@ def test_desktop_checks_page_not_search_preview(desktop_chat, monkeypatch, quest
         return (f'<html><body><table><tr><td><a class="result-link" href="{url}">Source</a></td></tr>'
                 f'<tr><td class="result-snippet">{wrong}</td></tr></table></body></html>')
 
+    monkeypatch.setattr(web_reader, "search_html", read)
     monkeypatch.setattr(web_reader, "read", read)
     script(monkeypatch, call("web_search", query="sample"), call("fetch_url", url=url), answer(wrong), answer(right))
     result = desktop_chat.run(question, "verified", lambda q: prompts.append(q) or True)
-    assert len(prompts) == 2 and "sample" in prompts[0] and url in prompts[1]
+    assert not prompts
     assert len(calls) == 2 and calls[1] == url
     assert not desktop_chat.exit_code and right in result and url in result and wrong not in result
 
@@ -453,20 +488,21 @@ def test_desktop_keeps_verified_dates_and_clocks_together(desktop_chat, monkeypa
           {"name":"Мастер-класс","startDate":"2090-01-03T11:00"}
         ]</script></body></html>""")
     wrong = answer("Лекция 02.01.2090 в 11:00.")
-    script(monkeypatch, call("fetch_url", url=url), wrong, wrong)
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw: f'<a class="result-link" href="{url}">Source</a>')
+    script(monkeypatch, call("web_search", query="лекция"), call("fetch_url", url=url), wrong, wrong)
     result = desktop_chat.run("Когда лекция?", "program", lambda q: True)
     assert "02.01.2090 — Лекция · 18:30" in result and url in result
     assert "02.01.2090 в 11:00" not in result and not desktop_chat.exit_code
 
 
 def test_desktop_rejects_a_claim_when_only_a_search_preview_exists(desktop_chat, monkeypatch):
-    monkeypatch.setattr(web_reader, "read", lambda *a, **kw:
+    monkeypatch.setattr(web_reader, "search_html", lambda *a, **kw:
                         '<a class="result-link" href="https://example.org">Цена 400</a>')
     bad = answer("Цена 400 рублей.")
     script(monkeypatch, call("web_search", query="цена"), bad, bad)
     prompts = []
     result = desktop_chat.run("Найди в интернете цену", "preview", lambda q: prompts.append(q) or True)
-    assert len(prompts) == 1 and desktop_chat.exit_code and "400" not in result
+    assert not prompts and desktop_chat.exit_code and "400" not in result
 
 
 def test_desktop_private_network_is_not_a_web_source(monkeypatch):

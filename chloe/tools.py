@@ -1436,38 +1436,40 @@ class Tools:
             query = " ".join(query.split())
             if not query.isprintable() or len(query) > 1024:
                 return "Error: укажите короткий поисковый запрос без управляющих символов."
-            if self.confirm(f"Отправить запрос в DuckDuckGo?\n{query}") is not True:
-                return "User declined."
-        for backend in (("lite",) if self.managed else ("duckduckgo,brave", "lite")):
+            if re.search(r"(?i)(?:~/|/Users/|/home/|[a-z]:\\|\S+@\S+\.\S+|"
+                         r"\b(?:password|пароль|api[_ -]?key|token|токен)\s*[:=]|"
+                         r"\b(?:bearer\s+|sk-)[\w-]{12,})", query):
+                return "Error: запрос содержит локальный путь или личные данные."
+        for backend in (("lite", "html") if self.managed else ("duckduckgo,brave", "lite")):
+            execution.check()
             try:
-                if backend == "lite":
-                    url = "https://lite.duckduckgo.com/lite/?" + urlencode({"q": query})
+                if backend in {"lite", "html"}:
+                    url = f"https://{backend}.duckduckgo.com/{backend}/?" + urlencode({"q": query})
                     if self.managed:
                         from . import web_reader
                         if _web_url_blocked(url):
-                            return "Error: website blocked by the domain filter."
-                        raw = web_reader.read(url, timeout=10)
+                            detail = "website blocked by the domain filter"
+                            continue
+                        raw = web_reader.search_html(url, timeout=6)
                     else:
                         _, charset, body = _http_get(url, timeout=5)
                         raw = _decode(body, charset)
                     page = html.fromstring(raw)
                     res = []
-                    for link in page.xpath('//a[@class="result-link"][@href]'):
-                        snippet = link.xpath('following::td[@class="result-snippet"][1]')
+                    for link in page.xpath('//a[@href and (@class="result-link" or @class="result__a")]'):
+                        snippet = [] if self.managed else link.xpath('following::td[@class="result-snippet"][1]')
                         res.append({"title": link.text_content(), "href": link.get("href"),
                                     "body": snippet[0].text_content() if snippet else ""})
                 else:
                     from ddgs import DDGS
                     res = DDGS(timeout=4).text(query, max_results=10, backend=backend)
             except Exception as exc:
-                if self.managed and isinstance(exc, (ValueError, OSError)):
-                    return f"Error: {exc}"
                 detail = type(exc).__name__
                 continue
             results = []
             for result in res or []:
                 url = result.get("href") or ""
-                if re.match(r"^(?:https?:)?//(?:\w+\.)?duckduckgo\.com/l/\?", url, re.I):
+                if re.match(r"^(?:(?:https?:)?//(?:\w+\.)?duckduckgo\.com)?/l/\?", url, re.I):
                     url = parse_qs(urlsplit(url).query).get("uddg", [""])[0]
                 if re.fullmatch(r"https?://[^/\s?#]+[^\s]*", url, re.I) and not _web_url_blocked(url):
                     title = " ".join((result.get("title") or url).split())
@@ -1476,6 +1478,8 @@ class Tools:
             if results:
                 return "\n\n".join(results[:6])
             detail = "no permitted results"
+        if self.managed:
+            return f"SEARCH FAILED ({detail}). Try a shorter query. Never invent a URL or answer from memory."
         return (
             f"SEARCH FAILED ({detail}). Use a known official source URL if available. Do not guess a path. "
             "Report missing evidence instead of answering from memory."
@@ -1494,8 +1498,6 @@ class Tools:
             from . import web_reader
             if not url.isprintable() or len(url) > 4096:
                 return "Error: некорректный адрес страницы."
-            if self.confirm(f"Открыть страницу в изолированном браузере для проверки фактов?\n{url}") is not True:
-                return "User declined."
             final_url = url
             raw = web_reader.read(url, timeout=15)
         else:
